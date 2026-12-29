@@ -26,7 +26,6 @@ import {
   WorkspaceId,
 } from '../types';
 import { SelfCheckinReviewBar } from './SelfCheckinReviewBar';
-import { ActivitiesManagerBar } from './ActivitiesManagerBar';
 import {
   formatDateVN,
   formatMonthYearLabel,
@@ -610,18 +609,6 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
           canEditGroup={canEditGroup}
           session={selfCheckinSession}
           onSaveSession={onSaveSelfCheckinSession}
-        />
-      )}
-
-      {workspaceId && (isAdmin || isLeader) && (
-        <ActivitiesManagerBar
-          workspaceId={workspaceId}
-          adminUid={adminUid}
-          isAdmin={isAdmin}
-          isLeader={isLeader}
-          groups={groups}
-          canEditGroup={canEditGroup}
-          onToast={onToast}
         />
       )}
 
