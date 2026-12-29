@@ -41,13 +41,18 @@ import {
 } from '../services/da02Store';
 import { exportDa02Workbook2027, importDa02Workbook2027 } from '../utils/da02Excel';
 import {
+  SheetQueueStatus,
   SheetSyncConfig,
-  SheetSyncTargets,
   UNLOCKED_SHEET_MAP,
+  buildAttendanceCellUpserts,
+  enqueueSheetCellUpserts,
+  fetchSheetDirectory,
   loadSheetSyncConfig,
   pingSheetSync,
+  resolveDa02WeekForKey,
   saveSheetSyncConfig,
-  syncUnlockedRangesToSheet,
+  subscribeSheetQueueStatus,
+  syncWeekToSheet,
 } from '../services/sheetSyncService';
 
 export type Da02HubTab = 'calendar' | 'movements' | 'stats' | 'reports' | 'groups' | 'sheet_sync' | 'workspaces';
@@ -63,6 +68,7 @@ interface Da02HubModalProps {
   onDa02StateChange: (next: Da02WorkspaceState) => void;
   members: Member[];
   attendance: Record<string, AttendanceWeekDoc>;
+  currentWeekKey?: string;
   isAdmin: boolean;
   onImportMembers?: (members: Member[]) => void;
 }
@@ -88,12 +94,16 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
   onDa02StateChange,
   members,
   attendance,
+  currentWeekKey,
   isAdmin,
   onImportMembers,
 }) => {
   const [activeTab, setActiveTab] = useState<Da02HubTab>(initialTab);
   const [selectedMonth, setSelectedMonth] = useState<number>(1);
-  const [selectedWeekKey, setSelectedWeekKey] = useState<string>('2027-01-W1');
+  const [selectedWeekKey, setSelectedWeekKey] = useState<string>(() => {
+    const resolved = currentWeekKey ? resolveDa02WeekForKey(currentWeekKey) : null;
+    return resolved?.weekKey ?? '2027-01-W1';
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -134,16 +144,25 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
   const [syncConfig, setSyncConfig] = useState<SheetSyncConfig>(() =>
     loadSheetSyncConfig(workspace.id)
   );
-  const [syncTargets, setSyncTargets] = useState<SheetSyncTargets>({
-    ids: true,
-    groups: true,
-    main: true,
-  });
   const [syncBusy, setSyncBusy] = useState(false);
+  const [queueStatus, setQueueStatus] = useState<SheetQueueStatus>({ pendingCount: 0, flushing: false });
 
   React.useEffect(() => {
     setSyncConfig(loadSheetSyncConfig(workspace.id));
+    return subscribeSheetQueueStatus(workspace.id, (status) => {
+      setQueueStatus(status);
+      if (status.lastSyncedAt || status.lastError) {
+        setSyncConfig(loadSheetSyncConfig(workspace.id));
+      }
+    });
   }, [workspace.id]);
+
+  React.useEffect(() => {
+    if (currentWeekKey) {
+      const resolved = resolveDa02WeekForKey(currentWeekKey);
+      if (resolved) setSelectedWeekKey(resolved.weekKey);
+    }
+  }, [currentWeekKey]);
 
   React.useEffect(() => {
     if (isOpen) setActiveTab(initialTab);
@@ -177,29 +196,51 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     }
   };
 
-  const handleRunUnlockedSync = async () => {
-    if (!syncTargets.ids && !syncTargets.groups && !syncTargets.main) {
-      showToast('Vui lòng chọn ít nhất 1 tab cần đồng bộ.');
-      return;
-    }
+  const handleLoadSheetDirectory = async () => {
     setSyncBusy(true);
     try {
-      const res = await syncUnlockedRangesToSheet({
+      const snap = await fetchSheetDirectory(syncConfig, workspace.id);
+      const now = new Date().toISOString();
+      if (snap.ok) {
+        const msg = `Đã tải danh mục từ "${snap.spreadsheetName || 'Sheet'}": ${snap.members?.length ?? 0} thành viên · ${snap.smallGroups?.length ?? 0} tổ nhỏ · ${snap.weekColumns?.length ?? 0} cột tuần.`;
+        updateSyncConfig({
+          lastSyncAt: now,
+          lastSyncStatus: 'ok',
+          lastSyncMessage: msg,
+        });
+        showToast(msg);
+      } else {
+        updateSyncConfig({
+          lastSyncAt: now,
+          lastSyncStatus: 'error',
+          lastSyncMessage: snap.error || 'Không tải được danh mục Sheet',
+        });
+        showToast(`Lỗi: ${snap.error || 'Không tải được danh mục Sheet'}`);
+      }
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleSyncCurrentWeek = async () => {
+    setSyncBusy(true);
+    try {
+      const res = await syncWeekToSheet({
         config: syncConfig,
         workspace,
         state: da02State,
         members,
         attendance,
-        targets: syncTargets,
+        weekKey: selectedWeekKey,
       });
       const now = new Date().toISOString();
       updateSyncConfig({
         lastSyncAt: now,
         lastSyncStatus: res.ok ? 'ok' : 'error',
-        lastSyncMessage: res.ok ? (res.message || 'Đồng bộ thành công') : (res.error || 'Lỗi đồng bộ'),
+        lastSyncMessage: res.ok ? (res.message || 'Đồng bộ tuần thành công') : (res.error || 'Lỗi đồng bộ tuần'),
         lastReport: res,
       });
-      showToast(res.ok ? (res.message || 'Đã đồng bộ vùng mở khóa thành công!') : `Lỗi: ${res.error}`);
+      showToast(res.ok ? (res.message || 'Đã đồng bộ tuần hiện tại thành công!') : `Lỗi: ${res.error}`);
     } finally {
       setSyncBusy(false);
     }
@@ -250,7 +291,8 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
 
   const handleToggleHomeReceived = (memberId: string) => {
     const weekMap = { ...(da02State.homeVisitReceived[selectedWeekKey] ?? {}) };
-    weekMap[memberId] = !weekMap[memberId];
+    const nextVal = !weekMap[memberId];
+    weekMap[memberId] = nextVal;
     commitState({
       ...da02State,
       homeVisitReceived: {
@@ -258,6 +300,17 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
         [selectedWeekKey]: weekMap,
       },
     });
+    const member = members.find((m) => m.id === memberId);
+    if (member) {
+      const cells = buildAttendanceCellUpserts({
+        workspaceId: workspace.id,
+        weekKey: selectedWeekKey,
+        member,
+        memberCode: da02State.memberMeta[memberId]?.memberCode,
+        homeVisitReceived: nextVal,
+      });
+      enqueueSheetCellUpserts(workspace.id, cells);
+    }
   };
 
   const handleToggleNtxConfirm = (monthKey: string) => {
@@ -274,13 +327,22 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     e.preventDefault();
     if (!newGroupName.trim()) return;
     const nextIndex = da02State.smallGroups.length + 1;
+    const trimmedName = newGroupName.trim();
+    const trimmedLeader = newGroupLeader.trim();
     commitState({
       ...da02State,
       smallGroups: [
         ...da02State.smallGroups,
-        { index: nextIndex, name: newGroupName.trim(), leader: newGroupLeader.trim() },
+        { index: nextIndex, name: trimmedName, leader: trimmedLeader },
       ],
     });
+    if (nextIndex <= 20) {
+      const row = nextIndex + 1; // B2:C21
+      enqueueSheetCellUpserts(workspace.id, [
+        { sheet: 'ĐẶT TÊN TỔ NHỎ', row, col: 2, value: trimmedName },
+        { sheet: 'ĐẶT TÊN TỔ NHỎ', row, col: 3, value: trimmedLeader },
+      ]);
+    }
     setNewGroupName('');
     setNewGroupLeader('');
     showToast(`Đã thêm Tổ nhỏ #${nextIndex}`);
@@ -1003,85 +1065,80 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                 <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                 <div className="text-xs text-emerald-950 dark:text-emerald-200 space-y-1">
                   <p className="font-semibold">
-                    Chế độ ghi an toàn — Chỉ ghi vào 3 vùng mở khóa của {workspace.name}
+                    Chế độ siêu nhanh — Chạm đâu ghi đó (<code>upsertCells</code>) &amp; Đồng bộ 1 tuần (<code>syncWeek</code>)
                   </p>
                   <p className="text-[11px] leading-relaxed text-emerald-900/90 dark:text-emerald-200/90">
-                    Mỗi cột được bọc <code>try/catch</code> riêng: tự động né mọi ô có công thức (<code>getFormulas() !== &quot;&quot;</code>), né cột khóa bảo vệ và không bao giờ dừng lỗi giữa chừng.
+                    Bỏ quét toàn bộ 500 dòng × hàng trăm cột. Chỉ ghi vào 3 vùng mở khóa của <strong>{workspace.name}</strong>, tự động né mọi ô công thức (<code>getFormulas() !== &quot;&quot;</code>), cột khóa <code>E:J</code>, <code>K:L</code>, <code>AC:AD</code> và bọc <code>try/catch</code> từng ô/cột.
                   </p>
                 </div>
               </div>
 
-              {/* Visual Safe Write Map (3 interactive cards) */}
+              {/* Visual Safe Write Map (3 unlocked-range reference cards) */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    1. Chọn vùng mở khóa cần đồng bộ
+                    1. Bản đồ 3 vùng được phép ghi trên Bản sao Sheet
                   </h3>
-                  <span className="text-[11px] text-slate-500">
-                    Đã chọn {[syncTargets.ids, syncTargets.groups, syncTargets.main].filter(Boolean).length}/3 tab
+                  <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+                    Tuyệt đối né công thức &amp; cột khóa
                   </span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                  {UNLOCKED_SHEET_MAP.map((item) => {
-                    const checked = syncTargets[item.id];
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() =>
-                          setSyncTargets((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
-                        }
-                        className={`text-left rounded-xl p-3 border transition-all flex flex-col gap-2 ${
-                          checked
-                            ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-950/30 ring-1 ring-blue-500/20'
-                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                            {item.sheetName}
+                  {UNLOCKED_SHEET_MAP.map((item) => (
+                    <div
+                      key={item.id}
+                      className="text-left rounded-xl p-3 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col gap-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          {item.sheetName}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 text-[10px] font-medium">
+                          Mở khóa
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {item.unlockedRanges.map((rng) => (
+                          <span
+                            key={rng}
+                            className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 font-mono text-[10px] font-semibold"
+                          >
+                            {rng}
                           </span>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            readOnly
-                            className="w-4 h-4 rounded accent-blue-600 pointer-events-none shrink-0"
-                          />
-                        </div>
-                        <div className="flex flex-wrap gap-1">
-                          {item.unlockedRanges.map((rng) => (
-                            <span
-                              key={rng}
-                              className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 font-mono text-[10px] font-semibold"
-                            >
-                              {rng}
-                            </span>
-                          ))}
-                        </div>
-                        <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
-                          {item.fields}
-                        </p>
-                        <p className="text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 rounded-md px-2 py-1 mt-auto">
-                          🛡 {item.protectedNote}
-                        </p>
-                      </button>
-                    );
-                  })}
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                        {item.fields}
+                      </p>
+                      <p className="text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 rounded-md px-2 py-1 mt-auto">
+                        🛡 {item.protectedNote}
+                      </p>
+                    </div>
+                  ))}
                 </div>
               </div>
 
-              {/* Connection Settings */}
+              {/* Connection Settings & Single-Week Sync */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 bg-white dark:bg-slate-900">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <Link2 className="w-3.5 h-3.5 text-slate-500" />
                     2. Kết nối Apps Script — {workspace.code} · {workspace.shortName}
                   </h3>
-                  {!isAdmin && (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                      Chỉ Admin chỉnh cấu hình
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {(queueStatus.flushing || queueStatus.pendingCount > 0) && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 font-medium">
+                        {queueStatus.flushing
+                          ? 'Đang ghi upsertCells...'
+                          : `Hàng đợi: ${queueStatus.pendingCount} ô`}
+                      </span>
+                    )}
+                    {!isAdmin && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                        Chỉ Admin chỉnh cấu hình
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">
@@ -1113,28 +1170,64 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                   </div>
                 </div>
 
+                {/* Auto upsertCells toggle */}
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={syncConfig.autoSyncOnSave}
+                    onChange={(e) => updateSyncConfig({ autoSyncOnSave: e.target.checked })}
+                    disabled={!isAdmin}
+                    className="w-4 h-4 rounded accent-blue-600"
+                  />
+                  <span>
+                    Tự động ghi tức thì (<code>upsertCells</code>) khi bấm điểm danh hoặc sửa thành viên (gom hàng đợi sau 1.2 giây)
+                  </span>
+                </label>
+
+                {/* Week selector + action buttons */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleTestSheetSync()}
-                    disabled={syncBusy || !syncConfig.webAppUrl}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  <select
+                    value={selectedWeekKey}
+                    onChange={(e) => setSelectedWeekKey(e.target.value)}
+                    aria-label="Chọn tuần cần đồng bộ"
+                    className="px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
-                    <Link2 className="w-3.5 h-3.5" />
-                    {syncBusy ? 'Đang kiểm tra...' : 'Kiểm tra kết nối'}
-                  </button>
+                    {weeks2027.map((w) => (
+                      <option key={w.weekKey} value={w.weekKey}>
+                        Th.{String(w.month).padStart(2, '0')} · {w.label}
+                      </option>
+                    ))}
+                  </select>
+
                   <button
                     type="button"
-                    onClick={() => void handleRunUnlockedSync()}
+                    onClick={() => void handleSyncCurrentWeek()}
                     disabled={syncBusy || !syncConfig.webAppUrl}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-xs"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${syncBusy ? 'animate-spin' : ''}`} />
-                    Đồng bộ {[syncTargets.ids, syncTargets.groups, syncTargets.main].filter(Boolean).length} vùng đã chọn
+                    Đồng bộ Tuần hiện tại
                   </button>
-                  <span className="text-[11px] text-slate-500">
-                    ({members.length} hồ sơ · {da02State.smallGroups.length} tổ nhỏ)
-                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadSheetDirectory()}
+                    disabled={syncBusy || !syncConfig.webAppUrl}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/60 disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Tải danh mục Sheet
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleTestSheetSync()}
+                    disabled={syncBusy || !syncConfig.webAppUrl}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/60 disabled:opacity-50"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    {syncBusy ? 'Đang kiểm tra...' : 'Kiểm tra kết nối'}
+                  </button>
                 </div>
               </div>
 
@@ -1158,13 +1251,18 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
 
                   {syncConfig.lastReport?.updatedRanges && syncConfig.lastReport.updatedRanges.length > 0 && (
                     <div className="space-y-1">
-                      <div className="text-[11px] font-semibold opacity-80">Vùng đã ghi thành công:</div>
+                      <div className="text-[11px] font-semibold opacity-80">Vùng / ô đã ghi thành công:</div>
                       <div className="flex flex-wrap gap-1">
-                        {syncConfig.lastReport.updatedRanges.map((rng) => (
+                        {syncConfig.lastReport.updatedRanges.slice(0, 24).map((rng) => (
                           <span key={rng} className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-900/60 border border-emerald-300 dark:border-emerald-800 font-mono text-[10px]">
                             {rng}
                           </span>
                         ))}
+                        {syncConfig.lastReport.updatedRanges.length > 24 && (
+                          <span className="px-1.5 py-0.5 rounded bg-white/60 dark:bg-slate-900/40 text-[10px]">
+                            +{syncConfig.lastReport.updatedRanges.length - 24} ô khác
+                          </span>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1172,7 +1270,7 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                   {syncConfig.lastReport?.skippedProtected && syncConfig.lastReport.skippedProtected.length > 0 && (
                     <div className="space-y-1 pt-1">
                       <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                        Cột bị khóa bảo vệ đã tự động bỏ qua (try/catch):
+                        Ô / cột bị khóa bảo vệ đã tự động bỏ qua (try/catch):
                       </div>
                       <ul className="list-disc list-inside text-[10px] space-y-0.5 text-amber-900 dark:text-amber-200 font-mono">
                         {syncConfig.lastReport.skippedProtected.map((s) => (
@@ -1187,13 +1285,13 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
               {/* Compact Setup Guide */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 text-xs space-y-1.5 text-slate-600 dark:text-slate-400">
                 <h4 className="font-semibold text-slate-900 dark:text-slate-100">
-                  Cài đặt nhanh (`google-apps-script/SyncToSheet.gs`)
+                  Cài đặt / Cập nhật nhanh (<code>google-apps-script/SyncToSheet.gs</code>)
                 </h4>
                 <ol className="list-decimal list-inside space-y-1 text-[11px]">
                   <li>Mở file <strong>Bản sao của DA02_PN16_TAN_PHU_2027</strong> → <strong>Tiện ích mở rộng → Apps Script</strong>.</li>
-                  <li>Cập nhật toàn bộ nội dung file <code>google-apps-script/SyncToSheet.gs</code> và đặt mã <code>SYNC_SECRET</code>.</li>
-                  <li>Bấm <strong>Triển khai → Tùy chọn triển khai mới → Ứng dụng web</strong> (Thực thi: Tôi, Truy cập: Bất kỳ ai).</li>
-                  <li>Dán URL vào mục 2 phía trên → bấm <strong>Kiểm tra kết nối</strong> → chọn các vùng và bấm <strong>Đồng bộ</strong>.</li>
+                  <li>Dán toàn bộ nội dung mới của file <code>google-apps-script/SyncToSheet.gs</code> và giữ nguyên mã <code>SYNC_SECRET</code>.</li>
+                  <li>Bấm <strong>Triển khai → Quản lý các bản triển khai → Chỉnh sửa → Phiên bản mới → Triển khai</strong>.</li>
+                  <li>Bấm <strong>Tải danh mục Sheet</strong> 1 lần để App nhớ vị trí dòng/tuần → sau đó chạm điểm danh sẽ tự ghi tức thì, hoặc bấm <strong>Đồng bộ Tuần hiện tại</strong>.</li>
                 </ol>
               </div>
             </div>

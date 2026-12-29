@@ -1,19 +1,28 @@
 /**
- * Google Apps Script — Đồng bộ 1 chiều AN TOÀN từ Web App Điểm Danh PN 2027
- * vào đúng các vùng MỞ KHÓA của file `Bản sao của DA02_PN16_TAN_PHU_2027`:
+ * Google Apps Script — Kiến trúc đồng bộ SIÊU NHANH (chạm đâu ghi đó)
+ * cho Web App Điểm Danh PN 2027 ↔ `Bản sao của DA02_PN16_TAN_PHU_2027`.
  *
+ * Nguyên tắc AN TOÀN TUYỆT ĐỐI (né công thức & cột khóa):
  *  1. `TẠO MÃ ĐỊNH DANH`: CHỈ ghi `B7:D520` (Họ tên, Phái, Năm sinh) và `G7:I520` (Trạng thái, Địa chỉ, SĐT).
  *  2. `ĐẶT TÊN TỔ NHỎ`  : CHỈ ghi `B2:C21` (Tên tổ nhỏ, Phụ trách).
  *  3. `DANH SÁCH CHÍNH` : CHỈ ghi `A7:D500` và `P7:AMI500`.
- *     - TỰ ĐỘNG BỎ QUA cột công thức `E:J`, cột khóa `K:L`, `AC:AD` và MỌI ô có `getFormulas() !== ''`.
- *  4. Mọi thao tác ghi từng cột đều bọc `try/catch`: gặp cột bị khóa bảo vệ sẽ tự bỏ qua,
- *     không dừng lỗi giữa chừng và trả danh sách `skippedProtected` về giao diện App.
+ *     - TỰ ĐỘNG BỎ QUA cột công thức `E:J`, cột khóa `K:L`, `AC:AD`,
+ *       các cột mảng `=BYROW` / `=ARRAYFORMULA` ở hàng 7, và MỌI ô có `getFormulas() !== ""`.
+ *  4. Mọi thao tác ghi từng ô/cột đều bọc `try/catch`: gặp ô/cột khóa bảo vệ
+ *     sẽ tự động bỏ qua, không báo lỗi đỏ làm dừng script.
  *
- * Cách cài đặt:
- *  1. Mở Google Sheet -> Tiện ích mở rộng -> Apps Script.
- *  2. Dán toàn bộ file này vào Code.gs.
- *  3. Đổi `DEFAULT_SYNC_SECRET` bên dưới (hoặc thêm Script Property `SYNC_SECRET`).
- *  4. Triển khai -> Tùy chọn triển khai mới -> Ứng dụng web (Execute as: Me, Access: Anyone).
+ * Các chế độ hỗ trợ:
+ *  - `doGet(e)`                 : Trả về danh sách thành viên, tổ nhỏ, mã định danh & bản đồ cột tuần gọn nhẹ (chỉ đọc đến `getLastRow()`).
+ *  - `action: "ping"`           : Kiểm tra kết nối & 3 tab mục tiêu.
+ *  - `action: "getData"`        : Đọc dữ liệu gọn nhẹ tương tự `doGet` (qua POST kèm `secret`).
+ *  - `action: "upsertCells"`    : Ghi trực tiếp mảng các ô `{ sheet, a1, value }` hoặc `{ sheet, row, col, value }` (hoặc tra theo `memberCode`).
+ *  - `action: "syncWeek"`       : Chỉ ghi đúng 1 tuần đang chọn trên `DANH SÁCH CHÍNH` (chỉ đọc đến `getLastRow()`).
+ *
+ * Cách cài đặt / cập nhật:
+ *  1. Mở `Bản sao của DA02_PN16_TAN_PHU_2027` -> Tiện ích mở rộng -> Apps Script.
+ *  2. Dán toàn bộ file này vào Code.gs và lưu lại.
+ *  3. Đổi `DEFAULT_SYNC_SECRET` (hoặc đặt Script Property `SYNC_SECRET`).
+ *  4. Triển khai -> Quản lý các bản triển khai -> Chỉnh sửa -> Phiên bản mới -> Triển khai.
  */
 
 var DEFAULT_SYNC_SECRET = 'DOI_MA_BI_MAT_TAI_DAY_2027';
@@ -30,11 +39,24 @@ function colToLetter_(col) {
 }
 
 function letterToCol_(letter) {
+  var clean = String(letter || '').trim().toUpperCase();
   var col = 0;
-  for (var i = 0; i < letter.length; i++) {
-    col = col * 26 + (letter.charCodeAt(i) - 64);
+  for (var i = 0; i < clean.length; i++) {
+    var code = clean.charCodeAt(i);
+    if (code < 65 || code > 90) return -1;
+    col = col * 26 + (code - 64);
   }
   return col;
+}
+
+function parseA1_(a1) {
+  var m = String(a1 || '').trim().toUpperCase().match(/^([A-Z]+)(\d+)$/);
+  if (!m) return null;
+  return {
+    col: letterToCol_(m[1]),
+    row: parseInt(m[2], 10),
+    colLetter: m[1],
+  };
 }
 
 // Blocked columns on DANH SÁCH CHÍNH: E:J (5..10), K:L (11..12), AC:AD (29..30)
@@ -49,6 +71,9 @@ var BLOCKED_MAIN_COLS_ = (function () {
   return map;
 })();
 
+var MIN_MAIN_WEEK_COL_ = letterToCol_('P');   // 16
+var MAX_MAIN_WEEK_COL_ = letterToCol_('AMI'); // 919
+
 function getConfiguredSecret_() {
   var props = PropertiesService.getScriptProperties();
   var fromProps = props.getProperty('SYNC_SECRET');
@@ -62,17 +87,172 @@ function jsonResponse_(payload) {
 }
 
 /**
- * Safely writes a single column slice [startRow .. startRow + values2D.length - 1]
- * while strictly skipping:
- *   - any cell containing a formula (getFormulas() !== '')
- *   - any column blocked by Google Sheet protection (caught via try/catch)
+ * Strictly checks whether (sheetName, row, col) is inside the allowed unlocked ranges:
+ *  - TẠO MÃ ĐỊNH DANH : B7:D520, G7:I520
+ *  - ĐẶT TÊN TỔ NHỎ   : B2:C21
+ *  - DANH SÁCH CHÍNH  : A7:D500, P7:AMI500 (excluding E:J, K:L, AC:AD)
  */
-function safeWriteColumn_(sheet, colIndex, startRow, values2D, report, labelPrefix) {
+function isCellAllowed_(sheetName, row, col) {
+  if (!row || !col || row < 1 || col < 1) return false;
+
+  if (sheetName === 'TẠO MÃ ĐỊNH DANH') {
+    if (row < 7 || row > 520) return false;
+    return (col >= 2 && col <= 4) || (col >= 7 && col <= 9);
+  }
+
+  if (sheetName === 'ĐẶT TÊN TỔ NHỎ') {
+    return row >= 2 && row <= 21 && (col === 2 || col === 3);
+  }
+
+  if (sheetName === 'DANH SÁCH CHÍNH') {
+    if (row < 7 || row > 500) return false;
+    if (BLOCKED_MAIN_COLS_[col]) return false;
+    if (col >= 1 && col <= 4) return true;
+    return col >= MIN_MAIN_WEEK_COL_ && col <= MAX_MAIN_WEEK_COL_;
+  }
+
+  return false;
+}
+
+/**
+ * Detects whether a column on DANH SÁCH CHÍNH has a spilled array formula (BYROW / ARRAYFORMULA)
+ * starting at row 7 so we never overwrite a spilled cell in row 8..500.
+ */
+function isSpilledFormulaColumn_(sheet, sheetName, col, cache) {
+  if (sheetName !== 'DANH SÁCH CHÍNH' || col < MIN_MAIN_WEEK_COL_) return false;
+  var key = sheetName + ':' + col;
+  if (cache[key] !== undefined) return cache[key];
+  try {
+    var f7 = String(sheet.getRange(7, col).getFormula() || '').trim().toUpperCase();
+    var isSpill = f7.indexOf('=BYROW') === 0 || f7.indexOf('=ARRAYFORMULA') === 0;
+    cache[key] = isSpill;
+    return isSpill;
+  } catch (err) {
+    cache[key] = false;
+    return false;
+  }
+}
+
+/**
+ * Reads row 2 of DANH SÁCH CHÍNH (P2:AMI2) once to build a map of week labels -> startCol.
+ */
+function readWeekColumnMap_(mainSheet) {
+  var lastCol = Math.min(MAX_MAIN_WEEK_COL_, mainSheet.getLastColumn());
+  if (lastCol < MIN_MAIN_WEEK_COL_) return [];
+  var width = lastCol - MIN_MAIN_WEEK_COL_ + 1;
+  var headerRow2 = mainSheet.getRange(2, MIN_MAIN_WEEK_COL_, 1, width).getValues()[0];
+  var weeks = [];
+  for (var i = 0; i < headerRow2.length; i++) {
+    var label = String(headerRow2[i] || '').trim();
+    if (!label) continue;
+    if (/^TUẦN\s+\d+/i.test(label)) {
+      var col = MIN_MAIN_WEEK_COL_ + i;
+      weeks.push({
+        label: label,
+        startCol: col,
+        colLetter: colToLetter_(col),
+      });
+    }
+  }
+  return weeks;
+}
+
+/**
+ * Finds the starting column of a week in `DANH SÁCH CHÍNH` row 2.
+ */
+function resolveWeekStartCol_(mainSheet, query, cachedWeeks) {
+  if (query.startCol && Number(query.startCol) >= MIN_MAIN_WEEK_COL_) {
+    return Number(query.startCol);
+  }
+  if (query.weekColLetter) {
+    var c = letterToCol_(query.weekColLetter);
+    if (c >= MIN_MAIN_WEEK_COL_) return c;
+  }
+
+  var weeks = cachedWeeks || readWeekColumnMap_(mainSheet);
+  var targetLabel = String(query.weekLabel || '').trim().toUpperCase();
+  var targetDateRange = String(query.dateRange || '').trim();
+
+  if (targetLabel) {
+    for (var i = 0; i < weeks.length; i++) {
+      if (weeks[i].label.toUpperCase() === targetLabel) {
+        return weeks[i].startCol;
+      }
+    }
+  }
+
+  if (targetDateRange) {
+    for (var j = 0; j < weeks.length; j++) {
+      if (weeks[j].label.indexOf(targetDateRange) !== -1) {
+        return weeks[j].startCol;
+      }
+    }
+  }
+
+  // Fallback: extract (dd/mm/yyyy - dd/mm/yyyy) from weekLabel
+  var rangeMatch = targetLabel.match(/(\d{2}\/\d{2}\/\d{4}\s*-\s*\d{2}\/\d{2}\/\d{4})/);
+  if (rangeMatch) {
+    var norm = rangeMatch[1].replace(/\s+/g, ' ');
+    for (var k = 0; k < weeks.length; k++) {
+      if (weeks[k].label.replace(/\s+/g, ' ').indexOf(norm) !== -1) {
+        return weeks[k].startCol;
+      }
+    }
+  }
+
+  return -1;
+}
+
+/**
+ * Builds lightweight row lookup maps (memberCode -> row, fullName -> row) using ONLY getLastRow().
+ */
+function buildMemberRowLookup_(sheet, sheetName) {
+  var maxRow = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 520 : 500;
+  var lastRow = Math.min(maxRow, sheet.getLastRow());
+  var byCode = {};
+  var byName = {};
+  if (lastRow < 7) return { byCode: byCode, byName: byName, lastRow: 6 };
+
+  var numRows = lastRow - 7 + 1;
+  var codeCol = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 1 : 13; // A vs M
+  var nameCol = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 2 : 5;  // B vs E
+
+  var codes = sheet.getRange(7, codeCol, numRows, 1).getValues();
+  var names = sheet.getRange(7, nameCol, numRows, 1).getValues();
+
+  for (var i = 0; i < numRows; i++) {
+    var rowNum = 7 + i;
+    var c = String(codes[i][0] || '').trim().toUpperCase();
+    var n = String(names[i][0] || '').trim().toLowerCase();
+    if (c && byCode[c] === undefined) byCode[c] = rowNum;
+    if (n && byName[n] === undefined) byName[n] = rowNum;
+  }
+
+  return { byCode: byCode, byName: byName, lastRow: lastRow };
+}
+
+/**
+ * Safely writes a single column slice [startRow .. startRow + values2D.length - 1]
+ * strictly skipping formula cells, BYROW/ARRAYFORMULA columns, and protected columns via try/catch.
+ */
+function safeWriteColumn_(sheet, sheetName, colIndex, startRow, values2D, report, spillCache) {
   var numRows = values2D.length;
   if (numRows <= 0) return 0;
 
   var colLetter = colToLetter_(colIndex);
-  var rangeA1 = colLetter + startRow + ':' + colLetter + (startRow + numRows - 1);
+  var endRow = startRow + numRows - 1;
+  var rangeA1 = colLetter + startRow + ':' + colLetter + endRow;
+
+  if (!isCellAllowed_(sheetName, startRow, colIndex) || !isCellAllowed_(sheetName, endRow, colIndex)) {
+    report.skippedProtected.push(sheetName + '!' + rangeA1 + ' (ngoài vùng mở khóa)');
+    return 0;
+  }
+
+  if (isSpilledFormulaColumn_(sheet, sheetName, colIndex, spillCache)) {
+    report.skippedFormulas += numRows;
+    report.skippedProtected.push(sheetName + '!' + rangeA1 + ' (cột công thức mảng)');
+    return 0;
+  }
 
   try {
     var range = sheet.getRange(startRow, colIndex, numRows, 1);
@@ -100,253 +280,388 @@ function safeWriteColumn_(sheet, colIndex, startRow, values2D, report, labelPref
       report.skippedFormulas += formulaSkipped;
     }
     if (writtenCount > 0) {
-      report.updatedRanges.push(labelPrefix + '!' + rangeA1);
+      report.updatedRanges.push(sheetName + '!' + rangeA1);
     }
     return writtenCount;
   } catch (err) {
     report.skippedProtected.push(
-      labelPrefix + '!' + rangeA1 + ' (' + (err && err.message ? err.message : 'locked') + ')'
+      sheetName + '!' + rangeA1 + ' (' + (err && err.message ? err.message : 'locked') + ')'
     );
     return 0;
   }
 }
 
 /**
- * Writes an array of member objects into `TẠO MÃ ĐỊNH DANH`:
- * STRICTLY ONLY `B7:D520` and `G7:I520`.
+ * Mode 1: `action: "upsertCells"`
+ * Fast cell-level upsert (chạm đâu ghi đó).
+ * Accepts `body.cells`: array of:
+ *   - { sheet, a1, value }
+ *   - { sheet, row, col, value }
+ *   - { sheet, memberCode, fullName, col | colLetter | (weekLabel + meetingOffset), value }
  */
-function syncTaoMaDinhDanh_(ss, members, report) {
-  var sheet = ss.getSheetByName('TẠO MÃ ĐỊNH DANH');
-  if (!sheet) {
-    report.warnings.push('Không tìm thấy tab "TẠO MÃ ĐỊNH DANH".');
-    return 0;
+function handleUpsertCells_(ss, body) {
+  var cells = Array.isArray(body.cells) ? body.cells : [];
+  var report = {
+    written: 0,
+    updatedRanges: [],
+    skippedFormulas: 0,
+    skippedProtected: [],
+    warnings: [],
+  };
+
+  if (cells.length === 0) {
+    return report;
   }
-  if (!Array.isArray(members) || members.length === 0) return 0;
 
-  var startRow = 7;
-  var endRow = 520;
-  var maxRows = endRow - startRow + 1;
+  var sheetCache = {};
+  var lookupCache = {};
+  var weekColumnsCache = null;
+  var spillCache = {};
 
-  // Read existing codes in column A (A7:A520) — READ ONLY, never write column A
-  var codeRange = sheet.getRange(startRow, 1, maxRows, 1).getValues();
-  var codeToOffset = {};
-  var firstEmptyOffset = -1;
+  function getSheetCached_(name) {
+    if (sheetCache[name] === undefined) {
+      sheetCache[name] = ss.getSheetByName(name) || null;
+    }
+    return sheetCache[name];
+  }
 
-  for (var i = 0; i < maxRows; i++) {
-    var existingCode = String(codeRange[i][0] || '').trim().toUpperCase();
-    if (existingCode) {
-      codeToOffset[existingCode] = i;
-    } else if (firstEmptyOffset === -1) {
-      firstEmptyOffset = i;
+  for (var i = 0; i < cells.length; i++) {
+    var item = cells[i];
+    if (!item || !item.sheet) continue;
+    var sheetName = String(item.sheet).trim();
+    var sheet = getSheetCached_(sheetName);
+    if (!sheet) {
+      report.warnings.push('Không tìm thấy tab "' + sheetName + '".');
+      continue;
+    }
+
+    var row = Number(item.row) || 0;
+    var col = Number(item.col) || 0;
+
+    if (item.a1) {
+      var parsed = parseA1_(item.a1);
+      if (parsed) {
+        row = parsed.row;
+        col = parsed.col;
+      }
+    }
+
+    if (!col && item.colLetter) {
+      col = letterToCol_(item.colLetter);
+    }
+
+    // Resolve column from weekLabel + meetingOffset on DANH SÁCH CHÍNH
+    if (!col && sheetName === 'DANH SÁCH CHÍNH' && (item.weekLabel || item.dateRange || item.weekColLetter || item.startCol)) {
+      if (!weekColumnsCache) {
+        weekColumnsCache = readWeekColumnMap_(sheet);
+      }
+      var startCol = resolveWeekStartCol_(sheet, item, weekColumnsCache);
+      var offset = Number(item.meetingOffset);
+      if (startCol >= MIN_MAIN_WEEK_COL_ && !isNaN(offset) && offset >= 0 && offset <= 12) {
+        col = startCol + offset;
+      }
+    }
+
+    // Resolve row from memberCode / fullName if row not directly provided
+    if (!row && (item.memberCode || item.fullName) && (sheetName === 'DANH SÁCH CHÍNH' || sheetName === 'TẠO MÃ ĐỊNH DANH')) {
+      if (!lookupCache[sheetName]) {
+        lookupCache[sheetName] = buildMemberRowLookup_(sheet, sheetName);
+      }
+      var lk = lookupCache[sheetName];
+      var codeKey = String(item.memberCode || '').trim().toUpperCase();
+      var nameKey = String(item.fullName || '').trim().toLowerCase();
+      if (codeKey && lk.byCode[codeKey] !== undefined) {
+        row = lk.byCode[codeKey];
+      } else if (nameKey && lk.byName[nameKey] !== undefined) {
+        row = lk.byName[nameKey];
+      }
+    }
+
+    if (!row || !col) {
+      report.warnings.push('Bỏ qua ô không xác định vị trí tại ' + sheetName + ' (' + (item.memberCode || item.fullName || item.a1 || '?') + ').');
+      continue;
+    }
+
+    var a1Label = colToLetter_(col) + row;
+
+    // Strict unlocked range guard
+    if (!isCellAllowed_(sheetName, row, col)) {
+      report.skippedProtected.push(sheetName + '!' + a1Label + ' (ngoài vùng mở khóa)');
+      continue;
+    }
+
+    // Protect spilled array formula columns (BYROW / ARRAYFORMULA)
+    if (isSpilledFormulaColumn_(sheet, sheetName, col, spillCache)) {
+      report.skippedFormulas++;
+      report.skippedProtected.push(sheetName + '!' + a1Label + ' (cột công thức mảng)');
+      continue;
+    }
+
+    try {
+      var cell = sheet.getRange(row, col);
+      var existingFormula = String(cell.getFormula() || '').trim();
+      if (existingFormula !== '') {
+        report.skippedFormulas++;
+        continue;
+      }
+      var nextVal = item.value === undefined || item.value === null ? '' : item.value;
+      cell.setValue(nextVal);
+      report.written++;
+      report.updatedRanges.push(sheetName + '!' + a1Label);
+    } catch (err) {
+      report.skippedProtected.push(
+        sheetName + '!' + a1Label + ' (' + (err && err.message ? err.message : 'locked') + ')'
+      );
     }
   }
 
-  // Prepare 6 separate column buffers: B, C, D and G, H, I
-  var bVals = [], cVals = [], dVals = [];
-  var gVals = [], hVals = [], iVals = [];
-
-  var curB = sheet.getRange(startRow, 2, maxRows, 1).getValues();
-  var curC = sheet.getRange(startRow, 3, maxRows, 1).getValues();
-  var curD = sheet.getRange(startRow, 4, maxRows, 1).getValues();
-  var curG = sheet.getRange(startRow, 7, maxRows, 1).getValues();
-  var curH = sheet.getRange(startRow, 8, maxRows, 1).getValues();
-  var curI = sheet.getRange(startRow, 9, maxRows, 1).getValues();
-
-  for (var r = 0; r < maxRows; r++) {
-    bVals.push([curB[r][0]]);
-    cVals.push([curC[r][0]]);
-    dVals.push([curD[r][0]]);
-    gVals.push([curG[r][0]]);
-    hVals.push([curH[r][0]]);
-    iVals.push([curI[r][0]]);
-  }
-
-  var matched = 0;
-  for (var m = 0; m < members.length; m++) {
-    var item = members[m];
-    var mCode = String(item.memberCode || '').trim().toUpperCase();
-    var targetOffset = -1;
-
-    if (mCode && codeToOffset[mCode] !== undefined) {
-      targetOffset = codeToOffset[mCode];
-    } else {
-      continue; // Strict safety: only update existing code rows in A7:A520, never overwrite A
-    }
-
-    if (targetOffset >= 0 && targetOffset < maxRows) {
-      if (item.fullName !== undefined && item.fullName !== '') bVals[targetOffset] = [item.fullName];
-      if (item.gender !== undefined && item.gender !== '') cVals[targetOffset] = [item.gender];
-      if (item.birthYear !== undefined && item.birthYear !== '') dVals[targetOffset] = [item.birthYear];
-      if (item.status !== undefined && item.status !== '') gVals[targetOffset] = [item.status];
-      if (item.address !== undefined && item.address !== '') hVals[targetOffset] = [item.address];
-      if (item.phone !== undefined && item.phone !== '') iVals[targetOffset] = [item.phone];
-      matched++;
-    }
-  }
-
-  // Write each unlocked column independently with try/catch
-  safeWriteColumn_(sheet, 2, startRow, bVals, report, 'TẠO MÃ ĐỊNH DANH'); // B
-  safeWriteColumn_(sheet, 3, startRow, cVals, report, 'TẠO MÃ ĐỊNH DANH'); // C
-  safeWriteColumn_(sheet, 4, startRow, dVals, report, 'TẠO MÃ ĐỊNH DANH'); // D
-  safeWriteColumn_(sheet, 7, startRow, gVals, report, 'TẠO MÃ ĐỊNH DANH'); // G
-  safeWriteColumn_(sheet, 8, startRow, hVals, report, 'TẠO MÃ ĐỊNH DANH'); // H
-  safeWriteColumn_(sheet, 9, startRow, iVals, report, 'TẠO MÃ ĐỊNH DANH'); // I
-
-  return matched;
+  return report;
 }
 
 /**
- * Writes small group definitions into `ĐẶT TÊN TỔ NHỎ`:
- * STRICTLY ONLY `B2:C21`.
+ * Mode 2: `action: "syncWeek"`
+ * Syncs ONLY the selected week on `DANH SÁCH CHÍNH` (reads only up to getLastRow()).
+ * Supports:
+ *  - body.weekLabel (e.g. "TUẦN 1 (28/12/2026 - 03/01/2027)") or body.dateRange or body.startCol
+ *  - body.rows: [{ memberCode, fullName, cn, pa, diTg, duocTg, tn, bc, ntt, ncss }]
+ *  - Optional body.meetingOffset (0..12) to write ONLY 1 specific meeting column within the week.
  */
-function syncDatTenToNho_(ss, smallGroups, report) {
-  var sheet = ss.getSheetByName('ĐẶT TÊN TỔ NHỎ');
-  if (!sheet) {
-    report.warnings.push('Không tìm thấy tab "ĐẶT TÊN TỔ NHỎ".');
-    return 0;
-  }
-  if (!Array.isArray(smallGroups) || smallGroups.length === 0) return 0;
+function handleSyncWeek_(ss, body) {
+  var report = {
+    updatedRanges: [],
+    skippedProtected: [],
+    skippedFormulas: 0,
+    warnings: [],
+    matchedMembers: 0,
+    writtenCells: 0,
+    weekStartCol: -1,
+    weekColLetter: '',
+  };
 
-  var startRow = 2;
-  var maxRows = 20; // B2:C21
-  var bVals = [];
-  var cVals = [];
-
-  for (var i = 0; i < maxRows; i++) {
-    var g = smallGroups[i];
-    bVals.push([g && g.name ? g.name : '']);
-    cVals.push([g && g.leader ? g.leader : '']);
-  }
-
-  safeWriteColumn_(sheet, 2, startRow, bVals, report, 'ĐẶT TÊN TỔ NHỎ'); // B2:B21
-  safeWriteColumn_(sheet, 3, startRow, cVals, report, 'ĐẶT TÊN TỔ NHỎ'); // C2:C21
-
-  return Math.min(smallGroups.length, maxRows);
-}
-
-/**
- * Writes unlocked columns of `DANH SÁCH CHÍNH`:
- * STRICTLY ONLY `A7:D500` and `P7:AMI500`.
- * Automatically skips `E:J`, `K:L`, `AC:AD` and ANY cell with a formula.
- * Wraps every column in try/catch so protected columns are skipped gracefully.
- */
-function syncDanhSachChinh_(ss, payload, report) {
   var sheet = ss.getSheetByName('DANH SÁCH CHÍNH');
   if (!sheet) {
     report.warnings.push('Không tìm thấy tab "DANH SÁCH CHÍNH".');
-    return 0;
+    return report;
+  }
+
+  var startCol = resolveWeekStartCol_(sheet, body, null);
+  if (startCol < MIN_MAIN_WEEK_COL_ || startCol > MAX_MAIN_WEEK_COL_) {
+    report.warnings.push(
+      'Không tìm thấy cột tuần "' + (body.weekLabel || body.dateRange || body.weekKey || '') + '" trên hàng 2 của DANH SÁCH CHÍNH.'
+    );
+    return report;
+  }
+
+  report.weekStartCol = startCol;
+  report.weekColLetter = colToLetter_(startCol);
+
+  var lookup = buildMemberRowLookup_(sheet, 'DANH SÁCH CHÍNH');
+  if (lookup.lastRow < 7) {
+    report.warnings.push('DANH SÁCH CHÍNH chưa có dòng thành viên (hàng >= 7).');
+    return report;
   }
 
   var startRow = 7;
-  var endRow = 500;
-  var maxRows = endRow - startRow + 1;
-  var writtenMembers = 0;
-
-  // 1. Update A7:D500 (Mã gia đình, Tên tổ nhỏ, Tên ACE đi tư gia, Tổ nhỏ) — READ col M (Mã định danh) & E (Họ tên) to match
-  var memberList = Array.isArray(payload.members) ? payload.members : [];
-  if (memberList.length > 0) {
-    var codesColM = sheet.getRange(startRow, 13, maxRows, 1).getValues(); // M7:M500
-    var namesColE = sheet.getRange(startRow, 5, maxRows, 1).getValues();  // E7:E500
-
-    var codeToRowIdx = {};
-    var nameToRowIdx = {};
-    for (var i = 0; i < maxRows; i++) {
-      var codeStr = String(codesColM[i][0] || '').trim().toUpperCase();
-      var nameStr = String(namesColE[i][0] || '').trim().toLowerCase();
-      if (codeStr) codeToRowIdx[codeStr] = i;
-      if (nameStr) nameToRowIdx[nameStr] = i;
-    }
-
-    var curA = sheet.getRange(startRow, 1, maxRows, 1).getValues();
-    var curB = sheet.getRange(startRow, 2, maxRows, 1).getValues();
-    var curC = sheet.getRange(startRow, 3, maxRows, 1).getValues();
-    var curD = sheet.getRange(startRow, 4, maxRows, 1).getValues();
-
-    for (var m = 0; m < memberList.length; m++) {
-      var mem = memberList[m];
-      var mCode = String(mem.memberCode || '').trim().toUpperCase();
-      var mName = String(mem.fullName || '').trim().toLowerCase();
-      var idx = (mCode && codeToRowIdx[mCode] !== undefined)
-        ? codeToRowIdx[mCode]
-        : (mName && nameToRowIdx[mName] !== undefined ? nameToRowIdx[mName] : -1);
-
-      if (idx >= 0) {
-        if (mem.familyCode !== undefined && mem.familyCode !== '') curA[idx] = [mem.familyCode];
-        if (mem.smallGroupName !== undefined && mem.smallGroupName !== '') curB[idx] = [mem.smallGroupName];
-        if (mem.homeCareStatus !== undefined && mem.homeCareStatus !== '') curC[idx] = [mem.homeCareStatus];
-        if (mem.smallGroupIndex !== undefined && mem.smallGroupIndex !== '') curD[idx] = [mem.smallGroupIndex];
-        writtenMembers++;
-      }
-    }
-
-    safeWriteColumn_(sheet, 1, startRow, curA, report, 'DANH SÁCH CHÍNH'); // A7:A500
-    safeWriteColumn_(sheet, 2, startRow, curB, report, 'DANH SÁCH CHÍNH'); // B7:B500
-    safeWriteColumn_(sheet, 3, startRow, curC, report, 'DANH SÁCH CHÍNH'); // C7:C500
-    safeWriteColumn_(sheet, 4, startRow, curD, report, 'DANH SÁCH CHÍNH'); // D7:D500
+  var numRows = lookup.lastRow - startRow + 1;
+  var rows = Array.isArray(body.rows) ? body.rows : [];
+  if (rows.length === 0) {
+    return report;
   }
 
-  // 2. Optional attendance column updates inside P7:AMI500 (col 16 .. 919)
-  // Expects payload.attendanceColumns = [{ colLetter: 'Q', values: [{ memberCode, fullName, value }] }, ...]
-  var attCols = Array.isArray(payload.attendanceColumns) ? payload.attendanceColumns : [];
-  if (attCols.length > 0) {
-    var minCol = letterToCol_('P');   // 16
-    var maxCol = letterToCol_('AMI'); // 919
-    var codesM = sheet.getRange(startRow, 13, maxRows, 1).getValues();
-    var codeMap = {};
-    for (var ci = 0; ci < maxRows; ci++) {
-      var cStr = String(codesM[ci][0] || '').trim().toUpperCase();
-      if (cStr) codeMap[cStr] = ci;
+  // Offset map within a 15-column week block on DANH SÁCH CHÍNH:
+  // +0: CN, +1: P.Â, +2: ĐI TG, +3: ĐƯỢC TG, +4: TỔ, +5: BC, +6: NTT, +7..+12: NCSS (T2..T7)
+  // (+13 and +14 are BYROW formula columns — NEVER written!)
+  var fieldDefs = [
+    { offset: 0, key: 'cn' },
+    { offset: 1, key: 'pa' },
+    { offset: 2, key: 'diTg' },
+    { offset: 3, key: 'duocTg' },
+    { offset: 4, key: 'tn' },
+    { offset: 5, key: 'bc' },
+    { offset: 6, key: 'ntt' },
+  ];
+
+  // If caller requests NCSS columns (+7..+12), include them too
+  if (body.includeNcss !== false) {
+    for (var d = 7; d <= 12; d++) {
+      fieldDefs.push({ offset: d, key: 'ncss' });
+    }
+  }
+
+  // Optional single-column filter
+  if (body.meetingOffset !== undefined && body.meetingOffset !== null && body.meetingOffset !== '') {
+    var singleOff = Number(body.meetingOffset);
+    fieldDefs = fieldDefs.filter(function (f) { return f.offset === singleOff; });
+  }
+
+  // Pre-match rows once
+  var matchedRowIndices = [];
+  var seenRow = {};
+  for (var r = 0; r < rows.length; r++) {
+    var rec = rows[r];
+    var code = String(rec.memberCode || '').trim().toUpperCase();
+    var name = String(rec.fullName || '').trim().toLowerCase();
+    var rowNum = (code && lookup.byCode[code] !== undefined)
+      ? lookup.byCode[code]
+      : (name && lookup.byName[name] !== undefined ? lookup.byName[name] : -1);
+    if (rowNum >= startRow && rowNum <= lookup.lastRow) {
+      matchedRowIndices.push({ idx: rowNum - startRow, rec: rec });
+      if (!seenRow[rowNum]) {
+        seenRow[rowNum] = true;
+        report.matchedMembers++;
+      }
+    }
+  }
+
+  var spillCache = {};
+  for (var f = 0; f < fieldDefs.length; f++) {
+    var def = fieldDefs[f];
+    var colIdx = startCol + def.offset;
+    if (!isCellAllowed_('DANH SÁCH CHÍNH', startRow, colIdx)) {
+      report.skippedProtected.push('DANH SÁCH CHÍNH!' + colToLetter_(colIdx) + ' (cột khóa)');
+      continue;
     }
 
-    for (var ac = 0; ac < attCols.length; ac++) {
-      var colDef = attCols[ac];
-      if (!colDef || !colDef.colLetter) continue;
-      var colIdx = letterToCol_(String(colDef.colLetter).toUpperCase());
-
-      // Strict bounds & blocked columns guard (skip E:J, K:L, AC:AD)
-      if (colIdx < minCol || colIdx > maxCol || BLOCKED_MAIN_COLS_[colIdx]) {
-        report.skippedProtected.push('DANH SÁCH CHÍNH!' + colDef.colLetter + ' (cột khóa theo cấu hình)');
-        continue;
-      }
-
-      try {
-        var existingColVals = sheet.getRange(startRow, colIdx, maxRows, 1).getValues();
-        var entries = Array.isArray(colDef.values) ? colDef.values : [];
-        for (var e = 0; e < entries.length; e++) {
-          var ent = entries[e];
-          var ec = String(ent.memberCode || '').trim().toUpperCase();
-          if (ec && codeMap[ec] !== undefined) {
-            existingColVals[codeMap[ec]] = [ent.value];
+    try {
+      var colVals = sheet.getRange(startRow, colIdx, numRows, 1).getValues();
+      var dirty = false;
+      for (var m = 0; m < matchedRowIndices.length; m++) {
+        var entry = matchedRowIndices[m];
+        var v = entry.rec[def.key];
+        if (v !== undefined) {
+          var normalized = (v === 1 || v === true || v === '1') ? 1 : '';
+          if (colVals[entry.idx][0] !== normalized) {
+            colVals[entry.idx] = [normalized];
+            dirty = true;
           }
         }
-        safeWriteColumn_(sheet, colIdx, startRow, existingColVals, report, 'DANH SÁCH CHÍNH');
-      } catch (err) {
-        report.skippedProtected.push(
-          'DANH SÁCH CHÍNH!' + colDef.colLetter + ' (' + (err && err.message ? err.message : 'locked') + ')'
-        );
       }
+      if (dirty) {
+        var written = safeWriteColumn_(sheet, 'DANH SÁCH CHÍNH', colIdx, startRow, colVals, report, spillCache);
+        report.writtenCells += written;
+      }
+    } catch (err) {
+      report.skippedProtected.push(
+        'DANH SÁCH CHÍNH!' + colToLetter_(colIdx) + ' (' + (err && err.message ? err.message : 'locked') + ')'
+      );
     }
   }
 
-  return writtenMembers;
+  return report;
 }
 
-function doGet() {
-  return jsonResponse_({
+/**
+ * Lightweight data reader for `doGet` and `action: "getData"`:
+ * Reads ONLY up to `getLastRow()` on each of the 3 tabs.
+ */
+function buildLightweightSnapshot_(ss) {
+  var result = {
     ok: true,
-    service: 'Diem Danh PN 2027 — Safe Unlocked-Range Sync',
+    service: 'Diem Danh PN 2027 — Fast Sheet Sync (upsertCells + syncWeek)',
+    spreadsheetName: ss.getName(),
     allowedRanges: {
       'TẠO MÃ ĐỊNH DANH': ['B7:D520', 'G7:I520'],
       'ĐẶT TÊN TỔ NHỎ': ['B2:C21'],
-      'DANH SÁCH CHÍNH': ['A7:D500', 'P7:AMI500 (tự né E:J, K:L, AC:AD & công thức)'],
+      'DANH SÁCH CHÍNH': ['A7:D500', 'P7:AMI500 (né E:J, K:L, AC:AD & công thức)'],
     },
+    smallGroups: [],
+    idDirectory: [],
+    members: [],
+    weekColumns: [],
     timestamp: new Date().toISOString(),
-  });
+  };
+
+  // 1. ĐẶT TÊN TỔ NHỎ (A2:D{lastRow}, max row 21)
+  var grpSheet = ss.getSheetByName('ĐẶT TÊN TỔ NHỎ');
+  if (grpSheet) {
+    var grpLast = Math.min(21, grpSheet.getLastRow());
+    if (grpLast >= 2) {
+      var grpVals = grpSheet.getRange(2, 1, grpLast - 1, 4).getValues();
+      for (var g = 0; g < grpVals.length; g++) {
+        var gName = String(grpVals[g][1] || '').trim();
+        var gLeader = String(grpVals[g][2] || '').trim();
+        if (!gName && !gLeader) continue;
+        result.smallGroups.push({
+          row: 2 + g,
+          index: Number(grpVals[g][0]) || (g + 1),
+          name: gName,
+          leader: gLeader,
+          fullName: String(grpVals[g][3] || '').trim(),
+        });
+      }
+    }
+  }
+
+  // 2. TẠO MÃ ĐỊNH DANH (A7:I{lastRow}, max row 520)
+  var idSheet = ss.getSheetByName('TẠO MÃ ĐỊNH DANH');
+  if (idSheet) {
+    var idLast = Math.min(520, idSheet.getLastRow());
+    if (idLast >= 7) {
+      var idVals = idSheet.getRange(7, 1, idLast - 6, 9).getValues();
+      for (var i = 0; i < idVals.length; i++) {
+        var code = String(idVals[i][0] || '').trim();
+        var name = String(idVals[i][1] || '').trim();
+        if (!code && !name) continue;
+        result.idDirectory.push({
+          row: 7 + i,
+          memberCode: code,
+          fullName: name,
+          gender: String(idVals[i][2] || '').trim(),
+          birthYear: idVals[i][3] || '',
+          status: String(idVals[i][6] || '').trim(),
+          address: String(idVals[i][7] || '').trim(),
+          phone: String(idVals[i][8] || '').trim(),
+        });
+      }
+    }
+  }
+
+  // 3. DANH SÁCH CHÍNH (A7:M{lastRow}, max row 500) + Row 2 week map
+  var mainSheet = ss.getSheetByName('DANH SÁCH CHÍNH');
+  if (mainSheet) {
+    var mainLast = Math.min(500, mainSheet.getLastRow());
+    if (mainLast >= 7) {
+      var mainVals = mainSheet.getRange(7, 1, mainLast - 6, 13).getValues();
+      for (var m = 0; m < mainVals.length; m++) {
+        var mCode = String(mainVals[m][12] || '').trim();
+        var mName = String(mainVals[m][4] || '').trim();
+        if (!mCode && !mName) continue;
+        result.members.push({
+          row: 7 + m,
+          memberCode: mCode,
+          fullName: mName,
+          familyCode: String(mainVals[m][0] || '').trim(),
+          smallGroupName: String(mainVals[m][1] || '').trim(),
+          homeCareStatus: String(mainVals[m][2] || '').trim(),
+          smallGroupIndex: mainVals[m][3] === '' ? '' : mainVals[m][3],
+        });
+      }
+    }
+    result.weekColumns = readWeekColumnMap_(mainSheet);
+  }
+
+  return result;
+}
+
+function doGet(e) {
+  try {
+    var params = (e && e.parameter) ? e.parameter : {};
+    if (params.secret && String(params.secret).trim() !== getConfiguredSecret_()) {
+      return jsonResponse_({ ok: false, error: 'Sai mã SYNC_SECRET.' });
+    }
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    return jsonResponse_(buildLightweightSnapshot_(ss));
+  } catch (err) {
+    return jsonResponse_({
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
 }
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  lock.waitLock(15000);
 
   try {
     if (!e || !e.postData || !e.postData.contents) {
@@ -378,51 +693,67 @@ function doPost(e) {
       });
     }
 
-    var report = {
-      updatedRanges: [],
-      skippedProtected: [],
-      skippedFormulas: 0,
-      warnings: [],
-    };
-    var counts = {
-      idsUpdated: 0,
-      groupsUpdated: 0,
-      mainUpdated: 0,
-    };
-
-    var targets = body.targets || {};
-    var doIds = action === 'sync_ids' || action === 'sync_unlocked_all' || Boolean(targets.ids);
-    var doGroups = action === 'sync_groups' || action === 'sync_unlocked_all' || Boolean(targets.groups);
-    var doMain = action === 'sync_main' || action === 'sync_unlocked_all' || Boolean(targets.main);
-
-    if (doIds) {
-      counts.idsUpdated = syncTaoMaDinhDanh_(ss, body.members, report);
+    if (action === 'getData') {
+      return jsonResponse_(buildLightweightSnapshot_(ss));
     }
-    if (doGroups) {
-      counts.groupsUpdated = syncDatTenToNho_(ss, body.smallGroups, report);
+
+    if (action === 'upsertCells') {
+      var upsertRes = handleUpsertCells_(ss, body);
+      return jsonResponse_({
+        ok: true,
+        action: 'upsertCells',
+        spreadsheetName: ss.getName(),
+        counts: {
+          cellsWritten: upsertRes.written,
+        },
+        updatedRanges: upsertRes.updatedRanges,
+        skippedFormulas: upsertRes.skippedFormulas,
+        skippedProtected: upsertRes.skippedProtected,
+        warnings: upsertRes.warnings,
+        message:
+          'Đã ghi ' + upsertRes.written + ' ô lên Sheet' +
+          (upsertRes.skippedFormulas > 0 ? ' · Đã né ' + upsertRes.skippedFormulas + ' ô công thức' : '') +
+          (upsertRes.skippedProtected.length > 0 ? ' · Bỏ qua ' + upsertRes.skippedProtected.length + ' ô khóa' : '') +
+          '.',
+        updatedAt: nowStr,
+      });
     }
-    if (doMain) {
-      counts.mainUpdated = syncDanhSachChinh_(ss, body, report);
+
+    if (action === 'syncWeek') {
+      var weekRes = handleSyncWeek_(ss, body);
+      return jsonResponse_({
+        ok: weekRes.weekStartCol >= MIN_MAIN_WEEK_COL_,
+        action: 'syncWeek',
+        spreadsheetName: ss.getName(),
+        weekStartCol: weekRes.weekStartCol,
+        weekColLetter: weekRes.weekColLetter,
+        counts: {
+          mainUpdated: weekRes.matchedMembers,
+          cellsWritten: weekRes.writtenCells,
+        },
+        updatedRanges: weekRes.updatedRanges,
+        skippedFormulas: weekRes.skippedFormulas,
+        skippedProtected: weekRes.skippedProtected,
+        warnings: weekRes.warnings,
+        error: weekRes.weekStartCol < MIN_MAIN_WEEK_COL_
+          ? (weekRes.warnings[0] || 'Không tìm thấy cột tuần đang chọn trên DANH SÁCH CHÍNH.')
+          : undefined,
+        message:
+          weekRes.weekStartCol >= MIN_MAIN_WEEK_COL_
+            ? ('Đồng bộ tuần hoàn tất (từ cột ' + weekRes.weekColLetter + '): ' +
+              weekRes.matchedMembers + ' thành viên · ' +
+              weekRes.updatedRanges.length + ' cột cập nhật' +
+              (weekRes.skippedFormulas > 0 ? ' · Đã né ' + weekRes.skippedFormulas + ' ô công thức' : '') +
+              (weekRes.skippedProtected.length > 0 ? ' · Bỏ qua ' + weekRes.skippedProtected.length + ' cột khóa' : '') +
+              '.')
+            : undefined,
+        updatedAt: nowStr,
+      });
     }
 
     return jsonResponse_({
-      ok: true,
-      action: action,
-      spreadsheetName: ss.getName(),
-      counts: counts,
-      updatedRanges: report.updatedRanges,
-      skippedProtected: report.skippedProtected,
-      skippedFormulas: report.skippedFormulas,
-      warnings: report.warnings,
-      message:
-        'Đồng bộ an toàn hoàn tất: ' +
-        counts.idsUpdated + ' hồ sơ (Mã ĐD), ' +
-        counts.groupsUpdated + ' tổ nhỏ, ' +
-        counts.mainUpdated + ' dòng DS chính' +
-        (report.skippedFormulas > 0 ? ' · Đã né ' + report.skippedFormulas + ' ô công thức' : '') +
-        (report.skippedProtected.length > 0 ? ' · Đã bỏ qua ' + report.skippedProtected.length + ' cột khóa' : '') +
-        '.',
-      updatedAt: nowStr,
+      ok: false,
+      error: 'Action không hỗ trợ: ' + action + '. Chỉ hỗ trợ: ping, getData, upsertCells, syncWeek.',
     });
   } catch (err) {
     return jsonResponse_({

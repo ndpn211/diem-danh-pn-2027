@@ -67,6 +67,12 @@ import {
 } from '../types';
 import { getWeekInfoFromKey, shiftWeekKey } from '../utils/dates';
 import { compareGroupsNatural } from '../utils/sort';
+import { loadDa02State } from '../services/da02Store';
+import {
+  buildAttendanceCellUpserts,
+  buildMemberEditCellUpserts,
+  enqueueSheetCellUpserts,
+} from '../services/sheetSyncService';
 
 const LEGACY_LOCAL_STORAGE_KEY = 'diem_danh_tan_phu_v2';
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'diem_danh_active_workspace_v1';
@@ -825,6 +831,14 @@ export function useAppData() {
       try {
         await saveMemberCloud(workspace.id, user.uid, member, isNew);
         clearSyncError();
+        const da02 = loadDa02State(workspace.id);
+        const cells = buildMemberEditCellUpserts({
+          workspaceId: workspace.id,
+          member,
+          meta: da02.memberMeta[member.id],
+          smallGroups: da02.smallGroups,
+        });
+        enqueueSheetCellUpserts(workspace.id, cells);
         showToast(isNew ? 'Đã thêm thành viên.' : 'Đã cập nhật thành viên.');
       } catch (err) {
         reportWriteError(err, isNew ? 'Thêm thành viên' : 'Cập nhật thành viên');
@@ -998,10 +1012,23 @@ export function useAppData() {
             return { ...prev, attendance: nextAtt };
           });
           reportWriteError(err, 'Ghi điểm danh');
+          return;
         }
       }
+
+      const da02 = loadDa02State(activeWorkspaceId);
+      const cells = buildAttendanceCellUpserts({
+        workspaceId: activeWorkspaceId,
+        weekKey,
+        member,
+        memberCode: da02.memberMeta[member.id]?.memberCode,
+        bit,
+        present: (nextMask & bit) !== 0,
+      });
+      enqueueSheetCellUpserts(activeWorkspaceId, cells);
     },
     [
+      activeWorkspaceId,
       store.members,
       store.attendance,
       canEditGroup,
@@ -1119,6 +1146,21 @@ export function useAppData() {
           return;
         }
       }
+      const da02 = loadDa02State(activeWorkspaceId);
+      const bulkCells = changedIds.flatMap((mid) => {
+        const m = memberById.get(mid);
+        if (!m) return [];
+        return buildAttendanceCellUpserts({
+          workspaceId: activeWorkspaceId,
+          weekKey,
+          member: m,
+          memberCode: da02.memberMeta[m.id]?.memberCode,
+          bit,
+          present,
+        });
+      });
+      enqueueSheetCellUpserts(activeWorkspaceId, bulkCells);
+
       showToast(
         present
           ? `Đã đánh dấu có mặt cho ${changedIds.length} thành viên.`
@@ -1126,6 +1168,7 @@ export function useAppData() {
       );
     },
     [
+      activeWorkspaceId,
       store.members,
       store.attendance,
       canEditGroup,

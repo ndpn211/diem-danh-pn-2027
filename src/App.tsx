@@ -1209,6 +1209,7 @@ function AppContent() {
             onDa02StateChange={setDa02State}
             members={store.members}
             attendance={store.attendance}
+            currentWeekKey={selectedWeekKey}
             isAdmin={isAdmin}
             onImportMembers={(imported) => {
               void (async () => {

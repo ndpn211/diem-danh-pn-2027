@@ -1,31 +1,86 @@
 /**
- * Client service for safe 1-way sync into unlocked ranges of
- * `Bản sao của DA02_PN16_TAN_PHU_2027`:
+ * Client service for ultra-fast, safe sync into unlocked ranges of
+ * `Bản sao của DA02_PN16_TAN_PHU_2027` ("chạm đâu ghi đó"):
  *   - TẠO MÃ ĐỊNH DANH : B7:D520, G7:I520
  *   - ĐẶT TÊN TỔ NHỎ   : B2:C21
  *   - DANH SÁCH CHÍNH  : A7:D500, P7:AMI500 (auto skips E:J, K:L, AC:AD & any formula cell)
+ *
+ * Architecture:
+ *   - `upsertCells` (debounced 1.2s queue) for instant cell-level writes on attendance taps & member edits
+ *   - `syncWeek` for syncing ONLY the currently selected week on `DANH SÁCH CHÍNH`
+ *   - `getData` / `doGet` for lightweight directory & row/week column mapping (reads only up to `getLastRow()`)
  */
 
-import { AttendanceWeekDoc, Member, getMemberKind } from '../types';
-import { Da02WorkspaceMeta, Da02WorkspaceState, formatDa02MemberCode } from '../types/da02';
+import { AttendanceWeekDoc, Member, getMemberKind, isAttending } from '../types';
+import { Da02MemberMeta, Da02SmallGroupDef, Da02WorkspaceMeta, Da02WorkspaceState, formatDa02MemberCode } from '../types/da02';
+import { Da02WeekInfo, getDa02CalendarWeeks } from '../utils/calendar2027';
+import { getEffectiveHomeVisit } from '../utils/da02Attendance';
+import { getWeekInfoFromKey } from '../utils/dates';
 
-export interface SheetSyncTargets {
-  ids: boolean;    // TẠO MÃ ĐỊNH DANH (B7:D520, G7:I520)
-  groups: boolean; // ĐẶT TÊN TỔ NHỎ (B2:C21)
-  main: boolean;   // DANH SÁCH CHÍNH (A7:D500, P7:AMI500)
+export interface SheetCellUpsert {
+  sheet: 'TẠO MÃ ĐỊNH DANH' | 'ĐẶT TÊN TỔ NHỎ' | 'DANH SÁCH CHÍNH';
+  a1?: string;
+  row?: number;
+  col?: number;
+  colLetter?: string;
+  memberCode?: string;
+  fullName?: string;
+  weekLabel?: string;
+  dateRange?: string;
+  startCol?: number;
+  meetingOffset?: number;
+  value: string | number;
+}
+
+export interface SheetWeekColumnInfo {
+  label: string;
+  startCol: number;
+  colLetter: string;
+}
+
+export interface SheetDirectorySnapshot {
+  ok: boolean;
+  spreadsheetName?: string;
+  smallGroups?: Array<{ row: number; index: number; name: string; leader: string; fullName: string }>;
+  idDirectory?: Array<{
+    row: number;
+    memberCode: string;
+    fullName: string;
+    gender: string;
+    birthYear: string | number;
+    status: string;
+    address: string;
+    phone: string;
+  }>;
+  members?: Array<{
+    row: number;
+    memberCode: string;
+    fullName: string;
+    familyCode: string;
+    smallGroupName: string;
+    homeCareStatus: string;
+    smallGroupIndex: string | number;
+  }>;
+  weekColumns?: SheetWeekColumnInfo[];
+  timestamp?: string;
+  error?: string;
 }
 
 export interface SheetSyncReport {
   ok: boolean;
+  action?: string;
   message?: string;
   error?: string;
   updatedAt?: string;
   spreadsheetName?: string;
   foundTabs?: string[];
+  weekStartCol?: number;
+  weekColLetter?: string;
   counts?: {
     idsUpdated?: number;
     groupsUpdated?: number;
     mainUpdated?: number;
+    cellsWritten?: number;
   };
   updatedRanges?: string[];
   skippedProtected?: string[];
@@ -43,7 +98,17 @@ export interface SheetSyncConfig {
   lastReport?: SheetSyncReport;
 }
 
+export interface SheetQueueStatus {
+  pendingCount: number;
+  flushing: boolean;
+  lastMessage?: string;
+  lastError?: string;
+  lastSyncedAt?: string;
+}
+
 const SYNC_KEY_PREFIX = 'da02_2027_sheet_sync_v1_';
+const CACHE_KEY_PREFIX = 'da02_2027_sheet_cache_v1_';
+const QUEUE_DEBOUNCE_MS = 1200;
 
 export const UNLOCKED_SHEET_MAP = [
   {
@@ -65,26 +130,26 @@ export const UNLOCKED_SHEET_MAP = [
     sheetName: 'DANH SÁCH CHÍNH',
     unlockedRanges: ['A7:D500', 'P7:AMI500'],
     protectedNote: 'Tự né cột công thức E:J, cột khóa K:L, AC:AD & mọi ô có công thức',
-    fields: 'Mã gia đình, Tổ nhỏ, Tư gia & điểm danh tuần (bọc try/catch từng cột)',
+    fields: 'Mã gia đình, Tổ nhỏ, Tư gia & điểm danh đúng 1 tuần (upsertCells / syncWeek)',
   },
 ];
 
 export function loadSheetSyncConfig(workspaceId: string): SheetSyncConfig {
   try {
     const raw = localStorage.getItem(`${SYNC_KEY_PREFIX}${workspaceId}`);
-    if (!raw) return { webAppUrl: '', secret: '', autoSyncOnSave: false };
+    if (!raw) return { webAppUrl: '', secret: '', autoSyncOnSave: true };
     const parsed = JSON.parse(raw) as Partial<SheetSyncConfig>;
     return {
       webAppUrl: parsed.webAppUrl ?? '',
       secret: parsed.secret ?? '',
-      autoSyncOnSave: Boolean(parsed.autoSyncOnSave),
+      autoSyncOnSave: parsed.autoSyncOnSave !== undefined ? Boolean(parsed.autoSyncOnSave) : true,
       lastSyncAt: parsed.lastSyncAt,
       lastSyncStatus: parsed.lastSyncStatus,
       lastSyncMessage: parsed.lastSyncMessage,
       lastReport: parsed.lastReport,
     };
   } catch {
-    return { webAppUrl: '', secret: '', autoSyncOnSave: false };
+    return { webAppUrl: '', secret: '', autoSyncOnSave: true };
   }
 }
 
@@ -97,13 +162,87 @@ export function saveSheetSyncConfig(workspaceId: string, config: SheetSyncConfig
   return config;
 }
 
-async function postToAppsScript(url: string, payload: Record<string, unknown>): Promise<SheetSyncReport> {
+interface CachedSheetIndex {
+  mainRowByCode: Record<string, number>;
+  mainRowByName: Record<string, number>;
+  idRowByCode: Record<string, number>;
+  idRowByName: Record<string, number>;
+  weekStartColByLabel: Record<string, number>;
+  weekColumns: SheetWeekColumnInfo[];
+  updatedAt: string;
+}
+
+const memoryIndexCache = new Map<string, CachedSheetIndex>();
+
+function loadCachedSheetIndex(workspaceId: string): CachedSheetIndex | null {
+  const mem = memoryIndexCache.get(workspaceId);
+  if (mem) return mem;
+  try {
+    const raw = localStorage.getItem(`${CACHE_KEY_PREFIX}${workspaceId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedSheetIndex;
+    memoryIndexCache.set(workspaceId, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedSheetIndex(workspaceId: string, snapshot: SheetDirectorySnapshot): CachedSheetIndex {
+  const mainRowByCode: Record<string, number> = {};
+  const mainRowByName: Record<string, number> = {};
+  const idRowByCode: Record<string, number> = {};
+  const idRowByName: Record<string, number> = {};
+  const weekStartColByLabel: Record<string, number> = {};
+
+  (snapshot.members ?? []).forEach((m) => {
+    const c = m.memberCode.trim().toUpperCase();
+    const n = m.fullName.trim().toLowerCase();
+    if (c) mainRowByCode[c] = m.row;
+    if (n) mainRowByName[n] = m.row;
+  });
+
+  (snapshot.idDirectory ?? []).forEach((d) => {
+    const c = d.memberCode.trim().toUpperCase();
+    const n = d.fullName.trim().toLowerCase();
+    if (c) idRowByCode[c] = d.row;
+    if (n) idRowByName[n] = d.row;
+  });
+
+  const weekColumns = snapshot.weekColumns ?? [];
+  weekColumns.forEach((w) => {
+    weekStartColByLabel[w.label.trim().toUpperCase()] = w.startCol;
+  });
+
+  const index: CachedSheetIndex = {
+    mainRowByCode,
+    mainRowByName,
+    idRowByCode,
+    idRowByName,
+    weekStartColByLabel,
+    weekColumns,
+    updatedAt: snapshot.timestamp || new Date().toISOString(),
+  };
+
+  memoryIndexCache.set(workspaceId, index);
+  try {
+    localStorage.setItem(`${CACHE_KEY_PREFIX}${workspaceId}`, JSON.stringify(index));
+  } catch {
+    // ignore quota errors
+  }
+  return index;
+}
+
+async function postToAppsScript<T = SheetSyncReport>(
+  url: string,
+  payload: Record<string, unknown>
+): Promise<T> {
   const cleanUrl = url.trim();
   if (!cleanUrl || !/^https:\/\/script\.google\.com\/macros\/s\//.test(cleanUrl)) {
     return {
       ok: false,
       error: 'URL Web App không hợp lệ (phải bắt đầu bằng https://script.google.com/macros/s/).',
-    };
+    } as T;
   }
 
   try {
@@ -118,17 +257,17 @@ async function postToAppsScript(url: string, payload: Record<string, unknown>): 
 
     const text = await res.text();
     try {
-      return JSON.parse(text) as SheetSyncReport;
+      return JSON.parse(text) as T;
     } catch {
-      return res.ok
+      return (res.ok
         ? { ok: true, message: 'Đã gửi dữ liệu tới Google Sheet.' }
-        : { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 120)}` };
+        : { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 120)}` }) as T;
     }
   } catch (err) {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Không kết nối được tới Google Apps Script.',
-    };
+    } as T;
   }
 }
 
@@ -136,7 +275,7 @@ export async function pingSheetSync(
   config: SheetSyncConfig,
   workspace: Da02WorkspaceMeta
 ): Promise<SheetSyncReport> {
-  return postToAppsScript(config.webAppUrl, {
+  return postToAppsScript<SheetSyncReport>(config.webAppUrl, {
     action: 'ping',
     secret: config.secret.trim(),
     workspace: {
@@ -149,73 +288,462 @@ export async function pingSheetSync(
   });
 }
 
-export async function syncUnlockedRangesToSheet(params: {
+/**
+ * Fetches lightweight directory & week column map from Apps Script (`action: "getData"`, reads only to `getLastRow()`).
+ * Caches row & column indices locally so subsequent `upsertCells` writes hit exact `(row, col)` directly.
+ */
+export async function fetchSheetDirectory(
+  config: SheetSyncConfig,
+  workspaceId: string
+): Promise<SheetDirectorySnapshot> {
+  const res = await postToAppsScript<SheetDirectorySnapshot>(config.webAppUrl, {
+    action: 'getData',
+    secret: config.secret.trim(),
+  });
+  if (res.ok) {
+    saveCachedSheetIndex(workspaceId, res);
+  }
+  return res;
+}
+
+/**
+ * Sends a batch of cell upserts directly via `action: "upsertCells"`.
+ */
+export async function upsertSheetCells(
+  config: SheetSyncConfig,
+  cells: SheetCellUpsert[]
+): Promise<SheetSyncReport> {
+  if (cells.length === 0) {
+    return { ok: true, action: 'upsertCells', counts: { cellsWritten: 0 }, message: 'Không có ô nào thay đổi.' };
+  }
+  return postToAppsScript<SheetSyncReport>(config.webAppUrl, {
+    action: 'upsertCells',
+    secret: config.secret.trim(),
+    cells,
+  });
+}
+
+/**
+ * Resolves any app weekKey (`2027-W01` or `2027-01-W1`) to its DA02 calendar week info.
+ */
+export function resolveDa02WeekForKey(weekKey: string): Da02WeekInfo | null {
+  const yearMatch = weekKey.match(/^(\d{4})/);
+  const year = yearMatch ? Number(yearMatch[1]) : 2027;
+  const candidateYears = year === 2027 ? [2027] : [year, 2027];
+
+  for (const y of candidateYears) {
+    const weeks = getDa02CalendarWeeks(y);
+    const exact = weeks.find((w) => w.weekKey === weekKey || w.isoWeekKey === weekKey);
+    if (exact) return exact;
+  }
+
+  // Fallback via Monday/Sunday date from ISO week key
+  if (/^\d{4}-W\d{2}$/.test(weekKey)) {
+    const info = getWeekInfoFromKey(weekKey);
+    const weeks = getDa02CalendarWeeks(info.year);
+    const byDate = weeks.find((w) => w.isoWeekKey === weekKey);
+    if (byDate) return byDate;
+    if (weeks.length > 0) return weeks[0];
+  }
+
+  return null;
+}
+
+function extractDateRangeFromLabel(label: string): string {
+  const m = label.match(/\(([^)]+)\)/);
+  return m ? m[1].trim() : '';
+}
+
+function findCachedStartCol(index: CachedSheetIndex | null, weekLabel: string, dateRange: string): number | undefined {
+  if (!index) return undefined;
+  const upper = weekLabel.trim().toUpperCase();
+  if (index.weekStartColByLabel[upper]) return index.weekStartColByLabel[upper];
+  if (dateRange) {
+    const hit = index.weekColumns.find((w) => w.label.includes(dateRange));
+    if (hit) return hit.startCol;
+  }
+  return undefined;
+}
+
+/**
+ * Maps an attendance bitmask bit to its column offset(s) inside a 15-column week block on `DANH SÁCH CHÍNH`:
+ *  - bit 1  (Cầu nguyện)  -> +0 (CN)
+ *  - bit 2  (Phúc Âm)     -> +1 (P.Â)
+ *  - bit 4  (Đi tư gia)   -> +2 (ĐI)
+ *  - bit 8  (Tổ nhỏ)      -> +4 (TỔ)
+ *  - bit 16 (Bàn-Chúa)    -> +5 (BC)
+ *  - bit 32 (Nói tiên tri)-> +6 (NTT)
+ *  - bit 64 (Đọc NCSS)    -> +7..+12 (T2..T7 so BYROW TRUNG BÌNH calculates 1/0 accurately)
+ */
+export function getMeetingOffsetsForBit(bit: number): number[] {
+  switch (bit) {
+    case 1:
+      return [0];
+    case 2:
+      return [1];
+    case 4:
+      return [2];
+    case 8:
+      return [4];
+    case 16:
+      return [5];
+    case 32:
+      return [6];
+    case 64:
+      return [7, 8, 9, 10, 11, 12];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Builds targeted `upsertCells` payloads for a single attendance toggle or bulk change.
+ */
+export function buildAttendanceCellUpserts(params: {
+  workspaceId: string;
+  weekKey: string;
+  member: Member;
+  memberCode?: string;
+  bit?: number;
+  present?: boolean;
+  homeVisitReceived?: boolean;
+}): SheetCellUpsert[] {
+  const { workspaceId, weekKey, member, memberCode, bit, present, homeVisitReceived } = params;
+  const week = resolveDa02WeekForKey(weekKey);
+  if (!week) return [];
+
+  const dateRange = extractDateRangeFromLabel(week.label);
+  const index = loadCachedSheetIndex(workspaceId);
+  const codeKey = (memberCode || '').trim().toUpperCase();
+  const nameKey = member.fullName.trim().toLowerCase();
+  const cachedRow =
+    (codeKey && index?.mainRowByCode[codeKey]) ||
+    (nameKey && index?.mainRowByName[nameKey]) ||
+    undefined;
+  const cachedStartCol = findCachedStartCol(index, week.label, dateRange);
+
+  const cells: SheetCellUpsert[] = [];
+
+  if (bit !== undefined && present !== undefined) {
+    const offsets = getMeetingOffsetsForBit(bit);
+    const val: 1 | '' = present ? 1 : '';
+    for (const offset of offsets) {
+      if (cachedRow && cachedStartCol) {
+        cells.push({
+          sheet: 'DANH SÁCH CHÍNH',
+          row: cachedRow,
+          col: cachedStartCol + offset,
+          value: val,
+        });
+      } else {
+        cells.push({
+          sheet: 'DANH SÁCH CHÍNH',
+          memberCode: codeKey || undefined,
+          fullName: member.fullName,
+          weekLabel: week.label,
+          dateRange,
+          meetingOffset: offset,
+          value: val,
+        });
+      }
+    }
+  }
+
+  if (homeVisitReceived !== undefined) {
+    const offset = 3; // ĐƯỢC TG
+    const val: 1 | '' = homeVisitReceived ? 1 : '';
+    if (cachedRow && cachedStartCol) {
+      cells.push({
+        sheet: 'DANH SÁCH CHÍNH',
+        row: cachedRow,
+        col: cachedStartCol + offset,
+        value: val,
+      });
+    } else {
+      cells.push({
+        sheet: 'DANH SÁCH CHÍNH',
+        memberCode: codeKey || undefined,
+        fullName: member.fullName,
+        weekLabel: week.label,
+        dateRange,
+        meetingOffset: offset,
+        value: val,
+      });
+    }
+  }
+
+  return cells;
+}
+
+/**
+ * Builds targeted `upsertCells` payloads when a member's profile is edited on UI.
+ * Only touches unlocked columns:
+ *  - `TẠO MÃ ĐỊNH DANH`: B (fullName), C (gender), D (birthYear), G (status), H (address), I (phone)
+ *  - `DANH SÁCH CHÍNH`: A (familyCode), B (smallGroupName), C (homeCareStatus), D (smallGroupIndex)
+ */
+export function buildMemberEditCellUpserts(params: {
+  workspaceId: string;
+  member: Member;
+  meta?: Da02MemberMeta;
+  smallGroups?: Da02SmallGroupDef[];
+}): SheetCellUpsert[] {
+  const { workspaceId, member, meta, smallGroups = [] } = params;
+  const index = loadCachedSheetIndex(workspaceId);
+  const codeKey = (meta?.memberCode || '').trim().toUpperCase();
+  const nameKey = member.fullName.trim().toLowerCase();
+
+  const idRow =
+    (codeKey && index?.idRowByCode[codeKey]) ||
+    (nameKey && index?.idRowByName[nameKey]) ||
+    undefined;
+  const mainRow =
+    (codeKey && index?.mainRowByCode[codeKey]) ||
+    (nameKey && index?.mainRowByName[nameKey]) ||
+    undefined;
+
+  const isSecondary = getMemberKind(member) === 'secondary';
+  const statusVal = meta?.status ?? (isSecondary ? 'Đang ở DS phụ' : 'Đang ở DS chính');
+  const groupName = meta?.smallGroupName || member.group || '';
+  const matchedGroup = smallGroups.find(
+    (g) =>
+      g.name.toLowerCase() === groupName.toLowerCase() ||
+      `${g.index}. ${g.name}`.toLowerCase() === groupName.toLowerCase()
+  );
+
+  const cells: SheetCellUpsert[] = [];
+
+  const pushIdCell = (col: number, value: string | number | undefined) => {
+    if (value === undefined) return;
+    cells.push(
+      idRow
+        ? { sheet: 'TẠO MÃ ĐỊNH DANH', row: idRow, col, value }
+        : { sheet: 'TẠO MÃ ĐỊNH DANH', memberCode: codeKey || undefined, fullName: member.fullName, col, value }
+    );
+  };
+
+  pushIdCell(2, member.fullName); // B
+  if (meta?.gender) pushIdCell(3, meta.gender); // C
+  if (meta?.birthYear) pushIdCell(4, meta.birthYear); // D
+  pushIdCell(7, statusVal); // G
+  if (meta?.address !== undefined) pushIdCell(8, meta.address); // H
+  if (member.phone !== undefined) pushIdCell(9, member.phone); // I
+
+  const pushMainCell = (col: number, value: string | number | undefined) => {
+    if (value === undefined) return;
+    cells.push(
+      mainRow
+        ? { sheet: 'DANH SÁCH CHÍNH', row: mainRow, col, value }
+        : { sheet: 'DANH SÁCH CHÍNH', memberCode: codeKey || undefined, fullName: member.fullName, col, value }
+    );
+  };
+
+  if (meta?.familyCode !== undefined) pushMainCell(1, meta.familyCode); // A
+  if (groupName) pushMainCell(2, groupName); // B
+  if (meta?.homeCareStatus !== undefined) pushMainCell(3, meta.homeCareStatus); // C
+  if (matchedGroup) pushMainCell(4, matchedGroup.index); // D
+
+  return cells;
+}
+
+/**
+ * Syncs ONLY the selected week's attendance columns on `DANH SÁCH CHÍNH` via `action: "syncWeek"`.
+ */
+export async function syncWeekToSheet(params: {
   config: SheetSyncConfig;
   workspace: Da02WorkspaceMeta;
   state: Da02WorkspaceState;
   members: Member[];
   attendance: Record<string, AttendanceWeekDoc>;
-  targets: SheetSyncTargets;
+  weekKey: string;
+  meetingOffset?: number;
 }): Promise<SheetSyncReport> {
-  const { config, workspace, state, members, targets } = params;
+  const { config, workspace, state, members, attendance, weekKey, meetingOffset } = params;
+  const week = resolveDa02WeekForKey(weekKey);
+  if (!week) {
+    return {
+      ok: false,
+      error: `Không xác định được tuần "${weekKey}" trong lịch DA02 2027.`,
+    };
+  }
 
-  const groupIndexByName = new Map<string, number>();
-  state.smallGroups.forEach((g) => {
-    groupIndexByName.set(g.name.toLowerCase(), g.index);
-    groupIndexByName.set(`${g.index}. ${g.name}`.toLowerCase(), g.index);
-  });
+  const dateRange = extractDateRangeFromLabel(week.label);
+  const index = loadCachedSheetIndex(workspace.id);
+  const cachedStartCol = findCachedStartCol(index, week.label, dateRange);
 
-  const payloadMembers = members.map((m, idx) => {
+  const doc = attendance[week.isoWeekKey] ?? attendance[week.weekKey] ?? attendance[weekKey];
+  const records = doc?.records ?? {};
+  const receivedMap =
+    state.homeVisitReceived[week.weekKey] ??
+    state.homeVisitReceived[week.isoWeekKey] ??
+    state.homeVisitReceived[weekKey] ??
+    {};
+
+  const rows = members.map((m, idx) => {
     const meta = state.memberMeta[m.id];
-    const isSecondary = getMemberKind(m) === 'secondary';
     const memberCode = meta?.memberCode || formatDa02MemberCode(workspace.idPrefix, idx + 1);
-    const groupName = meta?.smallGroupName || m.group || '';
-    const gIdx = groupIndexByName.get(groupName.toLowerCase()) ?? '';
+    const mask = records[m.id] ?? 0;
+    const didGo = isAttending(mask, 4);
+    const wasReceived = Boolean(receivedMap[m.id]);
+    const effHome = getEffectiveHomeVisit(didGo, wasReceived);
 
     return {
       memberCode,
       fullName: m.fullName,
-      gender: meta?.gender ?? '',
-      birthYear: meta?.birthYear ?? '',
-      status: meta?.status ?? (isSecondary ? 'Đang ở DS phụ' : 'Đang ở DS chính'),
-      address: meta?.address ?? '',
-      phone: m.phone ?? '',
-      familyCode: meta?.familyCode ?? '',
-      smallGroupName: groupName,
-      smallGroupIndex: gIdx,
-      homeCareStatus: meta?.homeCareStatus ?? '',
+      cn: isAttending(mask, 1) ? 1 : '',
+      pa: isAttending(mask, 2) ? 1 : '',
+      diTg: effHome === 'go' ? 1 : '',
+      duocTg: effHome === 'received' ? 1 : '',
+      tn: isAttending(mask, 8) ? 1 : '',
+      bc: isAttending(mask, 16) ? 1 : '',
+      ntt: isAttending(mask, 32) ? 1 : '',
+      ncss: isAttending(mask, 64) ? 1 : '',
     };
   });
 
-  const smallGroups = state.smallGroups.slice(0, 20).map((g) => ({
-    index: g.index,
-    name: g.name,
-    leader: g.leader,
-  }));
-
-  const action =
-    targets.ids && targets.groups && targets.main
-      ? 'sync_unlocked_all'
-      : targets.ids && !targets.groups && !targets.main
-      ? 'sync_ids'
-      : !targets.ids && targets.groups && !targets.main
-      ? 'sync_groups'
-      : !targets.ids && !targets.groups && targets.main
-      ? 'sync_main'
-      : 'sync_unlocked_all';
-
-  return postToAppsScript(config.webAppUrl, {
-    action,
-    targets,
+  return postToAppsScript<SheetSyncReport>(config.webAppUrl, {
+    action: 'syncWeek',
     secret: config.secret.trim(),
-    workspace: {
-      id: workspace.id,
-      code: workspace.code,
-      name: workspace.name,
-      idPrefix: workspace.idPrefix,
-      region: workspace.region,
-    },
-    members: payloadMembers,
-    smallGroups,
+    weekKey: week.weekKey,
+    weekLabel: week.label,
+    dateRange,
+    startCol: cachedStartCol,
+    meetingOffset,
+    includeNcss: true,
+    rows,
   });
+}
+
+// ============================================================================
+// Debounced cell-upsert queue ("chạm đâu ghi đó", batches taps within 1.2s)
+// ============================================================================
+
+interface WorkspaceQueue {
+  cellsByKey: Map<string, SheetCellUpsert>;
+  timer: ReturnType<typeof setTimeout> | null;
+  status: SheetQueueStatus;
+}
+
+const queues = new Map<string, WorkspaceQueue>();
+const statusListeners = new Map<string, Set<(status: SheetQueueStatus) => void>>();
+
+function getOrCreateQueue(workspaceId: string): WorkspaceQueue {
+  let q = queues.get(workspaceId);
+  if (!q) {
+    q = {
+      cellsByKey: new Map(),
+      timer: null,
+      status: { pendingCount: 0, flushing: false },
+    };
+    queues.set(workspaceId, q);
+  }
+  return q;
+}
+
+function emitQueueStatus(workspaceId: string) {
+  const q = queues.get(workspaceId);
+  if (!q) return;
+  const snapshot: SheetQueueStatus = { ...q.status };
+  statusListeners.get(workspaceId)?.forEach((fn) => fn(snapshot));
+}
+
+export function subscribeSheetQueueStatus(
+  workspaceId: string,
+  listener: (status: SheetQueueStatus) => void
+): () => void {
+  let set = statusListeners.get(workspaceId);
+  if (!set) {
+    set = new Set();
+    statusListeners.set(workspaceId, set);
+  }
+  set.add(listener);
+  const q = queues.get(workspaceId);
+  if (q) listener({ ...q.status });
+  return () => {
+    set?.delete(listener);
+  };
+}
+
+function buildCellDedupKey(cell: SheetCellUpsert): string {
+  return [
+    cell.sheet,
+    cell.a1 ?? '',
+    cell.row ?? '',
+    cell.col ?? '',
+    cell.colLetter ?? '',
+    cell.memberCode ?? '',
+    cell.fullName ?? '',
+    cell.weekLabel ?? '',
+    cell.meetingOffset ?? '',
+  ].join('|');
+}
+
+export async function flushSheetUpsertQueue(workspaceId: string): Promise<SheetSyncReport | null> {
+  const q = queues.get(workspaceId);
+  if (!q || q.cellsByKey.size === 0) return null;
+
+  if (q.timer) {
+    clearTimeout(q.timer);
+    q.timer = null;
+  }
+
+  const config = loadSheetSyncConfig(workspaceId);
+  if (!config.webAppUrl.trim() || !config.secret.trim()) {
+    q.cellsByKey.clear();
+    q.status = { pendingCount: 0, flushing: false };
+    emitQueueStatus(workspaceId);
+    return null;
+  }
+
+  const batch = Array.from(q.cellsByKey.values());
+  q.cellsByKey.clear();
+  q.status = { ...q.status, pendingCount: 0, flushing: true, lastError: undefined };
+  emitQueueStatus(workspaceId);
+
+  const res = await upsertSheetCells(config, batch);
+  const now = new Date().toISOString();
+
+  saveSheetSyncConfig(workspaceId, {
+    ...config,
+    lastSyncAt: now,
+    lastSyncStatus: res.ok ? 'ok' : 'error',
+    lastSyncMessage: res.ok ? (res.message || `Đã ghi ${batch.length} ô lên Sheet`) : (res.error || 'Lỗi ghi ô'),
+    lastReport: res,
+  });
+
+  q.status = {
+    pendingCount: q.cellsByKey.size,
+    flushing: false,
+    lastMessage: res.ok ? (res.message || `Đã ghi ${batch.length} ô`) : undefined,
+    lastError: res.ok ? undefined : (res.error || 'Lỗi ghi ô'),
+    lastSyncedAt: res.ok ? now : q.status.lastSyncedAt,
+  };
+  emitQueueStatus(workspaceId);
+
+  return res;
+}
+
+/**
+ * Enqueues one or more cell updates to be flushed via `action: "upsertCells"` after a short debounce (1.2s).
+ * No-ops silently if the workspace has not configured a Sheet Web App URL + secret or disabled `autoSyncOnSave`.
+ */
+export function enqueueSheetCellUpserts(workspaceId: string, cells: SheetCellUpsert[]): void {
+  if (!workspaceId || cells.length === 0) return;
+  const config = loadSheetSyncConfig(workspaceId);
+  if (!config.webAppUrl.trim() || !config.secret.trim() || !config.autoSyncOnSave) {
+    return;
+  }
+
+  const q = getOrCreateQueue(workspaceId);
+  for (const cell of cells) {
+    q.cellsByKey.set(buildCellDedupKey(cell), cell);
+  }
+  q.status = { ...q.status, pendingCount: q.cellsByKey.size };
+  emitQueueStatus(workspaceId);
+
+  if (q.timer) {
+    clearTimeout(q.timer);
+  }
+  q.timer = setTimeout(() => {
+    void flushSheetUpsertQueue(workspaceId);
+  }, QUEUE_DEBOUNCE_MS);
 }
