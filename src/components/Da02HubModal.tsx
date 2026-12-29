@@ -14,6 +14,9 @@ import {
   AlertCircle,
   Clock,
   Sparkles,
+  RefreshCw,
+  Link2,
+  ShieldCheck,
 } from 'lucide-react';
 import { AttendanceWeekDoc, Member, getChurchReportMembers, getMemberKind, isAttending } from '../types';
 import {
@@ -37,8 +40,15 @@ import {
   saveDa02State,
 } from '../services/da02Store';
 import { exportDa02Workbook2027, importDa02Workbook2027 } from '../utils/da02Excel';
+import {
+  SheetSyncConfig,
+  loadSheetSyncConfig,
+  pingSheetSync,
+  saveSheetSyncConfig,
+  syncDataToSheet,
+} from '../services/sheetSyncService';
 
-export type Da02HubTab = 'calendar' | 'movements' | 'stats' | 'reports' | 'groups' | 'workspaces';
+export type Da02HubTab = 'calendar' | 'movements' | 'stats' | 'reports' | 'groups' | 'sheet_sync' | 'workspaces';
 
 interface Da02HubModalProps {
   isOpen: boolean;
@@ -61,6 +71,7 @@ const HUB_TABS: { id: Da02HubTab; label: string; icon: React.ComponentType<{ cla
   { id: 'movements', label: 'Biến động & Chuyển PN', icon: ArrowLeftRight },
   { id: 'stats', label: 'Thống kê 2027', icon: BarChart3 },
   { id: 'reports', label: 'Tổng tháng & Sự kiện', icon: FileSpreadsheet },
+  { id: 'sheet_sync', label: 'Đồng bộ Sheet', icon: RefreshCw },
   { id: 'workspaces', label: 'Đa phòng nhóm', icon: Building2 },
 ];
 
@@ -118,6 +129,15 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     da02State.baselineOfficialCount !== null ? String(da02State.baselineOfficialCount) : ''
   );
 
+  const [syncConfig, setSyncConfig] = useState<SheetSyncConfig>(() =>
+    loadSheetSyncConfig(workspace.id)
+  );
+  const [syncBusy, setSyncBusy] = useState(false);
+
+  React.useEffect(() => {
+    setSyncConfig(loadSheetSyncConfig(workspace.id));
+  }, [workspace.id]);
+
   React.useEffect(() => {
     if (isOpen) setActiveTab(initialTab);
   }, [isOpen, initialTab]);
@@ -125,6 +145,53 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 3500);
+  };
+
+  const updateSyncConfig = (patch: Partial<SheetSyncConfig>) => {
+    const next = saveSheetSyncConfig(workspace.id, { ...syncConfig, ...patch });
+    setSyncConfig(next);
+    return next;
+  };
+
+  const handleTestSheetSync = async () => {
+    setSyncBusy(true);
+    try {
+      const res = await pingSheetSync(syncConfig, workspace);
+      const now = new Date().toISOString();
+      updateSyncConfig({
+        lastSyncAt: now,
+        lastSyncStatus: res.ok ? 'ok' : 'error',
+        lastSyncMessage: res.ok ? (res.message || 'Kết nối thành công') : (res.error || 'Lỗi kết nối'),
+      });
+      showToast(res.ok ? (res.message || 'Kết nối Google Sheet thành công!') : `Lỗi: ${res.error}`);
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleRunSheetSync = async (mode: 'week' | 'all') => {
+    setSyncBusy(true);
+    try {
+      const res = await syncDataToSheet({
+        config: syncConfig,
+        workspace,
+        state: da02State,
+        members,
+        attendance,
+        mode,
+        weekKey: selectedWeekKey,
+        year: 2027,
+      });
+      const now = new Date().toISOString();
+      updateSyncConfig({
+        lastSyncAt: now,
+        lastSyncStatus: res.ok ? 'ok' : 'error',
+        lastSyncMessage: res.ok ? (res.message || 'Đồng bộ thành công') : (res.error || 'Lỗi đồng bộ'),
+      });
+      showToast(res.ok ? (res.message || 'Đã đồng bộ sang Google Sheet!') : `Lỗi: ${res.error}`);
+    } finally {
+      setSyncBusy(false);
+    }
   };
 
   const weeks2027 = useMemo(() => getDa02CalendarWeeks(2027), []);
@@ -914,6 +981,152 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                     ))
                   )}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'sheet_sync' && (
+            <div className="space-y-4">
+              <div className="p-3.5 rounded-lg bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                <div className="text-xs text-blue-900 dark:text-blue-200 space-y-1">
+                  <p className="font-semibold">
+                    Đồng bộ 1 chiều App → Google Sheet khóa cứng ({workspace.name})
+                  </p>
+                  <p className="text-[11px] leading-relaxed">
+                    Web App là giao diện điểm danh &amp; nhập liệu chính trên điện thoại. Google Sheet của phòng nhóm khóa quyền <strong>Chỉ xem (Viewer)</strong>; dữ liệu sẽ tự chảy về các tab <code>APP_SYNC_DIEM_DANH</code>, <code>APP_SYNC_TONG_TUAN</code>, <code>APP_SYNC_BIEN_DONG</code>, <code>APP_SYNC_SU_KIEN</code> mà <strong>không bao giờ ghi đè ô công thức</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5 text-slate-500" />
+                    Cấu hình riêng cho {workspace.code} – {workspace.shortName}
+                  </h3>
+                  {!isAdmin && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                      Chỉ Admin chỉnh cấu hình
+                    </span>
+                  )}
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Google Apps Script Web App URL
+                    </label>
+                    <input
+                      type="url"
+                      value={syncConfig.webAppUrl}
+                      onChange={(e) => updateSyncConfig({ webAppUrl: e.target.value })}
+                      disabled={!isAdmin}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-60"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Mã bảo mật (`SYNC_SECRET`)
+                      </label>
+                      <input
+                        type="password"
+                        value={syncConfig.secret}
+                        onChange={(e) => updateSyncConfig({ secret: e.target.value })}
+                        disabled={!isAdmin}
+                        placeholder="Nhập SYNC_SECRET khớp với file SyncToSheet.gs"
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-60"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Tuần đồng bộ (`WEEK_KEY`)
+                      </label>
+                      <select
+                        value={selectedWeekKey}
+                        onChange={(e) => setSelectedWeekKey(e.target.value)}
+                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                      >
+                        {weeks2027.map((w) => (
+                          <option key={w.weekKey} value={w.weekKey}>
+                            {w.weekKey} · {w.shortRange}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={syncConfig.autoSyncOnSave}
+                      onChange={(e) => updateSyncConfig({ autoSyncOnSave: e.target.checked })}
+                      disabled={!isAdmin}
+                      className="w-3.5 h-3.5 rounded accent-blue-600"
+                    />
+                    <span>Bật đánh dấu tự động đồng bộ sang Sheet sau khi chốt tuần</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleTestSheetSync()}
+                    disabled={syncBusy || !syncConfig.webAppUrl}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    {syncBusy ? 'Đang kiểm tra...' : 'Kiểm tra kết nối'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRunSheetSync('week')}
+                    disabled={syncBusy || !syncConfig.webAppUrl}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncBusy ? 'animate-spin' : ''}`} />
+                    Đồng bộ tuần {selectedWeekKey}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRunSheetSync('all')}
+                    disabled={syncBusy || !syncConfig.webAppUrl}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncBusy ? 'animate-spin' : ''}`} />
+                    Đồng bộ tất cả tuần có dữ liệu
+                  </button>
+                </div>
+
+                {syncConfig.lastSyncMessage && (
+                  <div
+                    className={`mt-2 px-3 py-2 rounded-lg text-xs border flex items-center justify-between gap-2 ${
+                      syncConfig.lastSyncStatus === 'ok'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200'
+                        : 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/40 dark:border-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    <span>{syncConfig.lastSyncMessage}</span>
+                    {syncConfig.lastSyncAt && (
+                      <span className="text-[10px] opacity-75 shrink-0">
+                        {new Date(syncConfig.lastSyncAt).toLocaleString('vi-VN')}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 text-xs space-y-1.5 text-slate-600 dark:text-slate-400">
+                <h4 className="font-semibold text-slate-900 dark:text-slate-100">
+                  Cài đặt nhanh trong 2 phút (`google-apps-script/SyncToSheet.gs`)
+                </h4>
+                <ol className="list-decimal list-inside space-y-1 text-[11px]">
+                  <li>Mở Google Sheet của phòng nhóm → <strong>Tiện ích mở rộng → Apps Script</strong>.</li>
+                  <li>Dán toàn bộ code trong file <code>google-apps-script/SyncToSheet.gs</code> và đặt mã <code>SYNC_SECRET</code>.</li>
+                  <li>Bấm <strong>Triển khai → Tùy chọn triển khai mới → Ứng dụng web</strong> (Thực thi: Tôi, Truy cập: Bất kỳ ai).</li>
+                  <li>Dán URL nhận được vào ô phía trên và bấm <strong>Kiểm tra kết nối</strong>.</li>
+                </ol>
               </div>
             </div>
           )}

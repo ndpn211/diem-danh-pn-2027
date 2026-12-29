@@ -22,6 +22,7 @@ Web app quản lý & điểm danh phòng nhóm năm **2027** theo kiến trúc *
 - **Thống kê 2027**: tách cột **Số đủ tuần (chính thức)** và **Số tạm tính**, kèm checkbox **Xác nhận Nhóm TX (NTX)** theo từng tháng.
 - **Tổng tháng, Đối chiếu DS đầu năm (31/12/2026) & Lịch Sự kiện 2027**.
 - **Nhập / Xuất Excel (`exceljs`)** (`src/utils/da02Excel.ts`): xuất nhiều sheet chuẩn DA02 (`KHOI_TAO_PN_2027`, `ĐẶT TÊN TỔ NHỎ`, `TẠO MÃ ĐỊNH DANH`, `DS_EXPORT_2027`, `EXPORT_MASTER_2027`, `BC TUẦN TEST 2027`, `BC THÁNG TEST 2027`, `KHAI BÁO BIẾN ĐỘNG`, `SỰ KIỆN 2027`) và nhập trực tiếp file `DA02_PN16_TAN_PHU_2027.xlsx`.
+- **Đồng bộ 1 chiều App → Google Sheet khóa cứng** ([`google-apps-script/SyncToSheet.gs`](./google-apps-script/SyncToSheet.gs)): bảo vệ tuyệt đối ô công thức, khóa Sheet ở chế độ Chỉ xem (Viewer) và tự động đẩy điểm danh tuần, tổng tuần, biến động, sự kiện về Google Sheet riêng của từng phòng nhóm. Xem [`HUONG_DAN_DONG_BO_SHEET.md`](./google-apps-script/HUONG_DAN_DONG_BO_SHEET.md).
 
 ## 3. Chạy & Build
 
