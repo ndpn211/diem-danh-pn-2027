@@ -1,16 +1,37 @@
 /**
- * Client service for 1-way sync: Điểm Danh PN 2027 Web App -> locked Google Sheet (Apps Script Web App).
- * Uses Content-Type: text/plain;charset=utf-8 to avoid browser CORS preflight issues with script.google.com.
+ * Client service for safe 1-way sync into unlocked ranges of
+ * `Bản sao của DA02_PN16_TAN_PHU_2027`:
+ *   - TẠO MÃ ĐỊNH DANH : B7:D520, G7:I520
+ *   - ĐẶT TÊN TỔ NHỎ   : B2:C21
+ *   - DANH SÁCH CHÍNH  : A7:D500, P7:AMI500 (auto skips E:J, K:L, AC:AD & any formula cell)
  */
 
-import { AttendanceWeekDoc, Member, getChurchReportMembers, isAttending } from '../types';
-import {
-  DA02_MOVEMENT_LABELS,
-  Da02WorkspaceMeta,
-  Da02WorkspaceState,
-  formatDa02MemberCode,
-} from '../types/da02';
-import { buildDa02WeeklyRows, getEffectiveHomeVisit } from '../utils/da02Attendance';
+import { AttendanceWeekDoc, Member, getMemberKind } from '../types';
+import { Da02WorkspaceMeta, Da02WorkspaceState, formatDa02MemberCode } from '../types/da02';
+
+export interface SheetSyncTargets {
+  ids: boolean;    // TẠO MÃ ĐỊNH DANH (B7:D520, G7:I520)
+  groups: boolean; // ĐẶT TÊN TỔ NHỎ (B2:C21)
+  main: boolean;   // DANH SÁCH CHÍNH (A7:D500, P7:AMI500)
+}
+
+export interface SheetSyncReport {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  updatedAt?: string;
+  spreadsheetName?: string;
+  foundTabs?: string[];
+  counts?: {
+    idsUpdated?: number;
+    groupsUpdated?: number;
+    mainUpdated?: number;
+  };
+  updatedRanges?: string[];
+  skippedProtected?: string[];
+  skippedFormulas?: number;
+  warnings?: string[];
+}
 
 export interface SheetSyncConfig {
   webAppUrl: string;
@@ -19,9 +40,34 @@ export interface SheetSyncConfig {
   lastSyncAt?: string;
   lastSyncStatus?: 'ok' | 'error';
   lastSyncMessage?: string;
+  lastReport?: SheetSyncReport;
 }
 
 const SYNC_KEY_PREFIX = 'da02_2027_sheet_sync_v1_';
+
+export const UNLOCKED_SHEET_MAP = [
+  {
+    id: 'ids' as const,
+    sheetName: 'TẠO MÃ ĐỊNH DANH',
+    unlockedRanges: ['B7:D520', 'G7:I520'],
+    protectedNote: 'Giữ nguyên mã cột A, công thức cột K và các cột liên kết',
+    fields: 'Họ tên, Phái, Năm sinh, Trạng thái hồ sơ, Địa chỉ, Số ĐTDĐ',
+  },
+  {
+    id: 'groups' as const,
+    sheetName: 'ĐẶT TÊN TỔ NHỎ',
+    unlockedRanges: ['B2:C21'],
+    protectedNote: 'Giữ nguyên STT cột A và cột tên đầy đủ D',
+    fields: 'Tên các tổ nhỏ & người phụ trách (tối đa 20 tổ)',
+  },
+  {
+    id: 'main' as const,
+    sheetName: 'DANH SÁCH CHÍNH',
+    unlockedRanges: ['A7:D500', 'P7:AMI500'],
+    protectedNote: 'Tự né cột công thức E:J, cột khóa K:L, AC:AD & mọi ô có công thức',
+    fields: 'Mã gia đình, Tổ nhỏ, Tư gia & điểm danh tuần (bọc try/catch từng cột)',
+  },
+];
 
 export function loadSheetSyncConfig(workspaceId: string): SheetSyncConfig {
   try {
@@ -35,6 +81,7 @@ export function loadSheetSyncConfig(workspaceId: string): SheetSyncConfig {
       lastSyncAt: parsed.lastSyncAt,
       lastSyncStatus: parsed.lastSyncStatus,
       lastSyncMessage: parsed.lastSyncMessage,
+      lastReport: parsed.lastReport,
     };
   } catch {
     return { webAppUrl: '', secret: '', autoSyncOnSave: false };
@@ -50,15 +97,7 @@ export function saveSheetSyncConfig(workspaceId: string, config: SheetSyncConfig
   return config;
 }
 
-interface SyncResponse {
-  ok: boolean;
-  message?: string;
-  error?: string;
-  updatedAt?: string;
-  spreadsheetName?: string;
-}
-
-async function postToAppsScript(url: string, payload: Record<string, unknown>): Promise<SyncResponse> {
+async function postToAppsScript(url: string, payload: Record<string, unknown>): Promise<SheetSyncReport> {
   const cleanUrl = url.trim();
   if (!cleanUrl || !/^https:\/\/script\.google\.com\/macros\/s\//.test(cleanUrl)) {
     return {
@@ -71,7 +110,7 @@ async function postToAppsScript(url: string, payload: Record<string, unknown>): 
     const res = await fetch(cleanUrl, {
       method: 'POST',
       headers: {
-        // text/plain avoids CORS preflight OPTIONS request on Google Apps Script Web Apps
+        // text/plain avoids CORS preflight OPTIONS on Google Apps Script Web Apps
         'Content-Type': 'text/plain;charset=utf-8',
       },
       body: JSON.stringify(payload),
@@ -79,8 +118,7 @@ async function postToAppsScript(url: string, payload: Record<string, unknown>): 
 
     const text = await res.text();
     try {
-      const json = JSON.parse(text) as SyncResponse;
-      return json;
+      return JSON.parse(text) as SheetSyncReport;
     } catch {
       return res.ok
         ? { ok: true, message: 'Đã gửi dữ liệu tới Google Sheet.' }
@@ -94,7 +132,10 @@ async function postToAppsScript(url: string, payload: Record<string, unknown>): 
   }
 }
 
-export async function pingSheetSync(config: SheetSyncConfig, workspace: Da02WorkspaceMeta): Promise<SyncResponse> {
+export async function pingSheetSync(
+  config: SheetSyncConfig,
+  workspace: Da02WorkspaceMeta
+): Promise<SheetSyncReport> {
   return postToAppsScript(config.webAppUrl, {
     action: 'ping',
     secret: config.secret.trim(),
@@ -108,107 +149,64 @@ export async function pingSheetSync(config: SheetSyncConfig, workspace: Da02Work
   });
 }
 
-export async function syncDataToSheet(params: {
+export async function syncUnlockedRangesToSheet(params: {
   config: SheetSyncConfig;
   workspace: Da02WorkspaceMeta;
   state: Da02WorkspaceState;
   members: Member[];
   attendance: Record<string, AttendanceWeekDoc>;
-  mode: 'week' | 'all';
-  weekKey?: string;
-  year?: number;
-}): Promise<SyncResponse> {
-  const { config, workspace, state, members, attendance, mode, weekKey, year = 2027 } = params;
-  const officialMembers = getChurchReportMembers(members).filter((m) => m.isActive);
+  targets: SheetSyncTargets;
+}): Promise<SheetSyncReport> {
+  const { config, workspace, state, members, targets } = params;
 
-  const weeklyRows = buildDa02WeeklyRows({
-    year,
-    members,
-    attendance,
-    homeVisitReceived: state.homeVisitReceived,
+  const groupIndexByName = new Map<string, number>();
+  state.smallGroups.forEach((g) => {
+    groupIndexByName.set(g.name.toLowerCase(), g.index);
+    groupIndexByName.set(`${g.index}. ${g.name}`.toLowerCase(), g.index);
   });
 
-  const targetWeeks =
-    mode === 'week' && weekKey
-      ? weeklyRows.filter((w) => w.week.weekKey === weekKey || w.week.isoWeekKey === weekKey)
-      : weeklyRows.filter((w) => w.hasData);
+  const payloadMembers = members.map((m, idx) => {
+    const meta = state.memberMeta[m.id];
+    const isSecondary = getMemberKind(m) === 'secondary';
+    const memberCode = meta?.memberCode || formatDa02MemberCode(workspace.idPrefix, idx + 1);
+    const groupName = meta?.smallGroupName || m.group || '';
+    const gIdx = groupIndexByName.get(groupName.toLowerCase()) ?? '';
 
-  const rows: Record<string, unknown>[] = [];
-  targetWeeks.forEach((w) => {
-    const doc = attendance[w.week.isoWeekKey] ?? attendance[w.week.weekKey];
-    const records = doc?.records ?? {};
-    const receivedMap = state.homeVisitReceived[w.week.weekKey] ?? state.homeVisitReceived[w.week.isoWeekKey] ?? {};
-
-    officialMembers.forEach((m, idx) => {
-      const mask = records[m.id] ?? 0;
-      const didGo = isAttending(mask, 4);
-      const wasReceived = Boolean(receivedMap[m.id]);
-      const eff = getEffectiveHomeVisit(didGo, wasReceived); // Priority rule: ĐI TG wins
-      const memberCode = state.memberMeta[m.id]?.memberCode || formatDa02MemberCode(workspace.idPrefix, idx + 1);
-
-      rows.push({
-        weekKey: w.week.weekKey,
-        memberCode,
-        fullName: m.fullName,
-        cn: isAttending(mask, 1) ? 1 : 0,
-        pa: isAttending(mask, 2) ? 1 : 0,
-        diTg: eff === 'go' ? 1 : 0,
-        duocTg: eff === 'received' ? 1 : 0,
-        tn: isAttending(mask, 8) ? 1 : 0,
-        bc: isAttending(mask, 16) ? 1 : 0,
-        ntt: isAttending(mask, 32) ? 1 : 0,
-        ncss: isAttending(mask, 64) ? 1 : 0,
-      });
-    });
+    return {
+      memberCode,
+      fullName: m.fullName,
+      gender: meta?.gender ?? '',
+      birthYear: meta?.birthYear ?? '',
+      status: meta?.status ?? (isSecondary ? 'Đang ở DS phụ' : 'Đang ở DS chính'),
+      address: meta?.address ?? '',
+      phone: m.phone ?? '',
+      familyCode: meta?.familyCode ?? '',
+      smallGroupName: groupName,
+      smallGroupIndex: gIdx,
+      homeCareStatus: meta?.homeCareStatus ?? '',
+    };
   });
 
-  const weeklySummaries = targetWeeks.map((w) => ({
-    weekKey: w.week.weekKey,
-    month: w.week.month,
-    weekInMonth: w.week.weekInMonth,
-    startIso: w.week.startIso,
-    endIso: w.week.endIso,
-    cn: w.cn,
-    pa: w.pa,
-    diTg: w.diTg,
-    duocTg: w.duocTg,
-    tongTg: w.tongTg,
-    tn: w.tn,
-    bc: w.bc,
-    ntt: w.ntt,
-    ncss: w.ncss,
-    baptism: w.baptism,
+  const smallGroups = state.smallGroups.slice(0, 20).map((g) => ({
+    index: g.index,
+    name: g.name,
+    leader: g.leader,
   }));
 
-  const movements = state.movements.map((mv) => ({
-    eventCode: mv.eventCode,
-    memberCode: mv.memberCode,
-    memberName: mv.memberName,
-    effectiveDate: mv.effectiveDate,
-    type: mv.type,
-    typeLabel: DA02_MOVEMENT_LABELS[mv.type]?.label ?? mv.type,
-    status: mv.status === 'approved' ? 'HỢP LỆ' : mv.status === 'rejected' ? 'TỪ CHỐI' : 'CHỜ DUYỆT',
-    fromWorkspaceName: mv.fromWorkspaceName ?? '',
-    toWorkspaceName: mv.toWorkspaceName ?? '',
-    note: mv.note ?? '',
-  }));
-
-  const events = state.events.map((ev) => ({
-    id: ev.id,
-    weekKey: ev.weekKey,
-    startDate: ev.startDate,
-    endDate: ev.endDate,
-    eventType: ev.eventType,
-    title: ev.title,
-    location: ev.location,
-    owner: ev.owner,
-    priority: ev.priority,
-    status: ev.status,
-    note: ev.note ?? '',
-  }));
+  const action =
+    targets.ids && targets.groups && targets.main
+      ? 'sync_unlocked_all'
+      : targets.ids && !targets.groups && !targets.main
+      ? 'sync_ids'
+      : !targets.ids && targets.groups && !targets.main
+      ? 'sync_groups'
+      : !targets.ids && !targets.groups && targets.main
+      ? 'sync_main'
+      : 'sync_unlocked_all';
 
   return postToAppsScript(config.webAppUrl, {
-    action: mode === 'week' ? 'sync_week' : 'sync_all',
+    action,
+    targets,
     secret: config.secret.trim(),
     workspace: {
       id: workspace.id,
@@ -217,10 +215,7 @@ export async function syncDataToSheet(params: {
       idPrefix: workspace.idPrefix,
       region: workspace.region,
     },
-    weekKey: weekKey ?? '',
-    rows,
-    weeklySummaries,
-    movements,
-    events,
+    members: payloadMembers,
+    smallGroups,
   });
 }
