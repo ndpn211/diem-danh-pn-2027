@@ -1,0 +1,1265 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Droplets,
+  ListChecks,
+  Loader2,
+  Lock,
+  RotateCcw,
+  Undo2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  AttendanceWeekDoc,
+  getChurchReportMembers,
+  isAttending,
+  isStarAuxiliaryMember,
+  MeetingKey,
+  MEETINGS,
+  Member,
+  SelfCheckinSession,
+  TargetYearDoc,
+  WorkspaceId,
+} from '../types';
+import { SelfCheckinReviewBar } from './SelfCheckinReviewBar';
+import { ActivitiesManagerBar } from './ActivitiesManagerBar';
+import {
+  formatDateVN,
+  formatMonthYearLabel,
+  getWeekInfoFromKey,
+  getWeeksInMonth,
+  shiftWeekKey,
+} from '../utils/dates';
+import { MIN_YEAR } from '../utils/year';
+import { DisplayPreferences } from '../hooks/useDisplayPrefs';
+import { useBackButton } from '../hooks/useBackButton';
+import type { AttendanceHistoryEntry } from '../hooks/useAppData';
+import {
+  compareGroupsNatural,
+  compareMembersByGroupThenNameAZ,
+} from '../utils/sort';
+import { BaptismCheckinModal } from './BaptismCheckinModal';
+import { FloatingQuickSearch } from './FloatingQuickSearch';
+import { MeetingCheckinModal } from './MeetingCheckinModal';
+import { getMemberStatusForMonth, makeMonthKey } from '../utils/memberTurnover';
+
+/** 5 core meetings shown in the monthly member detail popup (excludes NTT & NCSS). */
+const CORE_FIVE_MEETING_SPECS: { key: MeetingKey; label: string; bit: number }[] = [
+  { key: 'gospel', label: 'Phúc âm', bit: 2 },
+  { key: 'prayer', label: 'Cầu nguyện', bit: 1 },
+  { key: 'homeMeeting', label: 'Tư gia', bit: 4 },
+  { key: 'smallGroup', label: 'Tổ nhỏ', bit: 8 },
+  { key: 'lordsTable', label: 'Bàn Chúa', bit: 16 },
+];
+
+const MEETING_ABBR: Partial<Record<MeetingKey, string>> = {
+  gospel: 'PA',
+  prayer: 'CN',
+  homeMeeting: 'TG',
+  smallGroup: 'TN',
+  lordsTable: 'BC',
+};
+
+function countCoreFiveMeetings(mask: number | undefined): number {
+  const m = mask ?? 0;
+  let count = 0;
+  for (const item of CORE_FIVE_MEETING_SPECS) {
+    if (isAttending(m, item.bit)) count += 1;
+  }
+  return count;
+}
+
+interface AttendanceTabProps {
+  members: Member[];
+  groups: string[];
+  attendance: Record<string, AttendanceWeekDoc>;
+  targets?: Record<number, TargetYearDoc>;
+  selectedWeekKey: string;
+  onSelectWeekKey: (wk: string) => void;
+  selectedYear: number;
+  onSelectYear?: (year: number) => void;
+  selectedMonth: number;
+  onSelectMonth: (month: number) => void;
+  onToggleAttendance: (weekKey: string, memberId: string, bit: number) => void;
+  onBulkSetAttendance: (weekKey: string, memberIds: string[], bit: number, present: boolean) => void;
+  onCommitAttendance?: (weekKey: string, pendingRecords: Record<string, number>) => Promise<void>;
+  onCopyPreviousWeek: (weekKey: string) => void;
+  onUndoAttendance?: () => Promise<AttendanceHistoryEntry | null>;
+  undoCount?: number;
+  lastAction?: AttendanceHistoryEntry | null;
+  displayPrefs: DisplayPreferences;
+  isLeader?: boolean;
+  isAdmin?: boolean;
+  isViewer?: boolean;
+  assignedGroups?: string[];
+  roleReady?: boolean;
+  userKey?: string;
+  canEditGroup?: (group: string) => boolean;
+  onSaveMember?: (member: Member, isNew: boolean) => Promise<void>;
+  workspaceId?: WorkspaceId;
+  adminUid?: string;
+  selfCheckinSession?: SelfCheckinSession;
+  onSaveSelfCheckinSession?: (session: SelfCheckinSession) => Promise<boolean>;
+  onToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
+}
+
+export const AttendanceTab: React.FC<AttendanceTabProps> = ({
+  members,
+  groups,
+  attendance,
+  targets = {},
+  selectedWeekKey,
+  onSelectWeekKey,
+  selectedYear,
+  onSelectYear,
+  selectedMonth,
+  onSelectMonth,
+  onToggleAttendance,
+  onCommitAttendance,
+  onCopyPreviousWeek,
+  onUndoAttendance,
+  undoCount = 0,
+  lastAction = null,
+  displayPrefs,
+  isLeader = false,
+  isAdmin = false,
+  isViewer = false,
+  assignedGroups = [],
+  roleReady = true,
+  userKey = 'guest',
+  canEditGroup = () => true,
+  onSaveMember,
+  workspaceId,
+  adminUid,
+  selfCheckinSession,
+  onSaveSelfCheckinSession,
+  onToast,
+}) => {
+  const [viewMode, setViewMode] = useState<'week' | 'month'>(() => {
+    if (typeof window === 'undefined') return 'week';
+    const raw = new URLSearchParams(window.location.search).get('mode')
+      ?? new URLSearchParams(window.location.search).get('view');
+    return raw === 'month' ? 'month' : 'week';
+  });
+  const [groupFilter, setGroupFilter] = useState<string>(() =>
+    roleReady && isLeader && assignedGroups.length > 0 ? assignedGroups[0] : 'ALL'
+  );
+  const [pendingChanges, setPendingChanges] = useState<Record<string, number>>({});
+  const [committing, setCommitting] = useState(false);
+  const [showMonthDetail, setShowMonthDetail] = useState(false);
+  const [activeMeeting, setActiveMeeting] = useState<(typeof MEETINGS)[number] | null>(null);
+  const [baptismModalOpen, setBaptismModalOpen] = useState(false);
+  const [detailModal, setDetailModal] = useState<{ member: Member; weekKey: string } | null>(null);
+  useBackButton(Boolean(detailModal), () => setDetailModal(null));
+  const hasInitializedFilterRef = useRef<boolean>(roleReady);
+  const lastUserKeyRef = useRef<string>(userKey);
+
+  useEffect(() => {
+    setPendingChanges({});
+  }, [selectedWeekKey]);
+
+  const pendingCount = Object.keys(pendingChanges).length;
+
+  const handleRevertPending = useCallback(() => {
+    setPendingChanges({});
+  }, []);
+
+  const handleConfirmPending = useCallback(async () => {
+    if (!onCommitAttendance || committing) return;
+    const snapshot = pendingChanges;
+    if (Object.keys(snapshot).length === 0) return;
+    setCommitting(true);
+    try {
+      await onCommitAttendance(selectedWeekKey, snapshot);
+      setPendingChanges({});
+    } catch {
+      // Keep pending changes so the user can retry without losing edits
+    } finally {
+      setCommitting(false);
+    }
+  }, [onCommitAttendance, committing, pendingChanges, selectedWeekKey]);
+
+  useEffect(() => {
+    if (lastUserKeyRef.current !== userKey) {
+      lastUserKeyRef.current = userKey;
+      hasInitializedFilterRef.current = false;
+    }
+    if (!roleReady || hasInitializedFilterRef.current) return;
+
+    const nextDefault = isLeader && assignedGroups.length > 0 ? assignedGroups[0] : 'ALL';
+    setGroupFilter(nextDefault);
+    hasInitializedFilterRef.current = true;
+  }, [roleReady, userKey, isLeader, assignedGroups]);
+
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [showUndoBar, setShowUndoBar] = useState(false);
+  const prevActionIdRef = useRef<string | null>(lastAction?.id ?? null);
+
+  // Show floating undo bar whenever a new attendance action is pushed
+  useEffect(() => {
+    if (!lastAction) {
+      setShowUndoBar(false);
+      prevActionIdRef.current = null;
+      return;
+    }
+    if (lastAction.id !== prevActionIdRef.current) {
+      prevActionIdRef.current = lastAction.id;
+      setShowUndoBar(true);
+      const timer = window.setTimeout(() => {
+        setShowUndoBar(false);
+      }, 8000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [lastAction]);
+
+  const handleUndo = useCallback(async () => {
+    if (!onUndoAttendance || undoCount === 0) return;
+    const restored = await onUndoAttendance();
+    if (restored) {
+      if (restored.weekKey !== selectedWeekKey) {
+        onSelectWeekKey(restored.weekKey);
+      }
+    }
+  }, [onUndoAttendance, undoCount, selectedWeekKey, onSelectWeekKey]);
+
+  // Keyboard shortcut: Ctrl+Z / Cmd+Z
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (undoCount > 0 && onUndoAttendance) {
+        e.preventDefault();
+        void handleUndo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [undoCount, onUndoAttendance, handleUndo]);
+
+  const sortedGroups = useMemo(
+    () => [...groups].sort(compareGroupsNatural),
+    [groups]
+  );
+
+  const weekInfo = getWeekInfoFromKey(selectedWeekKey);
+  const weekDoc = attendance[selectedWeekKey];
+  const monthWeeks = useMemo(
+    () => getWeeksInMonth(selectedYear, selectedMonth),
+    [selectedYear, selectedMonth]
+  );
+
+  const activeMonthKey =
+    viewMode === 'week'
+      ? makeMonthKey(weekInfo.year, weekInfo.month)
+      : makeMonthKey(selectedYear, selectedMonth);
+
+  const activeMonthMembers = useMemo(() => {
+    return members
+      .filter((m) => getMemberStatusForMonth(m, activeMonthKey) !== 'left')
+      .sort(compareMembersByGroupThenNameAZ);
+  }, [members, activeMonthKey]);
+
+  const filteredMembers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return members
+      .filter((m) => {
+        const status = getMemberStatusForMonth(m, activeMonthKey);
+        if (status === 'left') return false;
+        if (groupFilter !== 'ALL' && m.group !== groupFilter) return false;
+        if (q && !m.fullName.toLowerCase().includes(q) && !m.category.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      })
+      .sort(compareMembersByGroupThenNameAZ);
+  }, [members, activeMonthKey, groupFilter, searchQuery]);
+
+  const editableFilteredIds = useMemo(
+    () => filteredMembers.filter((m) => canEditGroup(m.group)).map((m) => m.id),
+    [filteredMembers, canEditGroup]
+  );
+  const hasAnyEditable = editableFilteredIds.length > 0;
+  const hasAnyReadOnly = editableFilteredIds.length < filteredMembers.length;
+  const isViewFullyReadOnly = filteredMembers.length > 0 && !hasAnyEditable;
+
+  const meetingTotals = useMemo(() => {
+    const totals: Record<MeetingKey, number> = {
+      prayer: 0,
+      gospel: 0,
+      homeMeeting: 0,
+      smallGroup: 0,
+      lordsTable: 0,
+      prophesying: 0,
+      lifeStudy: 0,
+    };
+    const recs = weekDoc?.records ?? {};
+    filteredMembers.forEach((m) => {
+      const mask = recs[m.id] ?? 0;
+      MEETINGS.forEach((mt) => {
+        if (isAttending(mask, mt.bit)) totals[mt.key] += 1;
+      });
+    });
+    return totals;
+  }, [filteredMembers, weekDoc]);
+
+  // Strict church-report guard: weekly target pills NEVER include secondary members.
+  const officialMeetingTotals = useMemo(() => {
+    const totals: Record<MeetingKey, number> = {
+      prayer: 0,
+      gospel: 0,
+      homeMeeting: 0,
+      smallGroup: 0,
+      lordsTable: 0,
+      prophesying: 0,
+      lifeStudy: 0,
+    };
+    const recs = weekDoc?.records ?? {};
+    getChurchReportMembers(filteredMembers).forEach((m) => {
+      const mask = recs[m.id] ?? 0;
+      MEETINGS.forEach((mt) => {
+        if (isAttending(mask, mt.bit)) totals[mt.key] += 1;
+      });
+    });
+    return totals;
+  }, [filteredMembers, weekDoc]);
+
+  const weeklyTargetPills = useMemo(() => {
+    const yearDoc = targets[weekInfo.year];
+    const weeksCount = getWeeksInMonth(weekInfo.year, weekInfo.month).length || 4;
+    const pills: {
+      key: MeetingKey;
+      label: string;
+      shortLabel: string;
+      actual: number;
+      target: number;
+      source: string;
+    }[] = [];
+
+    for (const mt of MEETINGS) {
+      const pair =
+        groupFilter !== 'ALL'
+          ? yearDoc?.groupTargets?.[groupFilter]?.[mt.key]
+          : yearDoc?.items?.[mt.key];
+      if (!pair) continue;
+
+      let targetVal = 0;
+      let source = '';
+      if (typeof pair.weekly === 'number' && pair.weekly > 0) {
+        targetVal = Math.round(pair.weekly);
+        source = 'mục tiêu tuần';
+      } else if (typeof pair.monthly === 'number' && pair.monthly > 0) {
+        targetVal = Math.round(pair.monthly / weeksCount);
+        source = `suy từ mục tiêu tháng (${pair.monthly}/${weeksCount} tuần)`;
+      } else if (typeof pair.annual === 'number' && pair.annual > 0) {
+        targetVal = Math.round(pair.annual / 52);
+        source = `suy từ mục tiêu năm (${pair.annual}/52 tuần)`;
+      }
+
+      if (targetVal > 0) {
+        pills.push({
+          key: mt.key,
+          label: mt.label,
+          shortLabel: mt.key === 'prayer' ? 'Cầu nguyện' : mt.shortLabel,
+          actual: officialMeetingTotals[mt.key] ?? 0,
+          target: targetVal,
+          source,
+        });
+      }
+    }
+
+    return pills;
+  }, [targets, weekInfo.year, weekInfo.month, groupFilter, officialMeetingTotals]);
+
+  return (
+    <div className="space-y-3 sm:space-y-4 min-w-0 max-w-full overflow-x-clip">
+      {/* Toolbar: Mode Tuần/Tháng + Date picker */}
+      <div className="bg-m3-surface-low rounded-2xl p-2.5 sm:p-3.5 space-y-2 sm:space-y-2.5 border border-m3-outline-variant/45 m3-transition min-w-0 max-w-full overflow-x-clip">
+        <div
+          className={`w-full min-w-0 max-w-full ${
+            viewMode === 'week'
+              ? 'grid grid-cols-[minmax(0,41%)_minmax(0,1fr)] gap-1.5 sm:gap-2 xl:flex xl:flex-row xl:items-center xl:justify-between'
+              : 'flex flex-col xl:flex-row xl:items-center xl:justify-between gap-1.5 sm:gap-2'
+          }`}
+        >
+          {/* Separated view mode pills */}
+          {viewMode === 'week' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setViewMode('week')}
+                className="w-full xl:w-auto h-8 px-2 sm:px-3 rounded-full inline-flex items-center justify-center text-[0.6875rem] sm:text-xs font-semibold tabular-nums whitespace-nowrap m3-transition bg-m3-primary-container text-m3-on-primary-container ring-1 ring-m3-primary/30"
+              >
+                Theo tuần
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('month');
+                  const info = getWeekInfoFromKey(selectedWeekKey);
+                  if (onSelectYear && info.year !== selectedYear) {
+                    onSelectYear(info.year);
+                  }
+                  if (info.month !== selectedMonth) {
+                    onSelectMonth(info.month);
+                  }
+                }}
+                className="w-full xl:w-auto h-8 px-2 sm:px-3 rounded-full inline-flex items-center justify-center text-[0.6875rem] sm:text-xs font-semibold tabular-nums whitespace-nowrap m3-transition bg-m3-surface-high text-m3-on-variant hover:text-m3-on-surface xl:mr-auto"
+              >
+                Tổng hợp điểm danh tháng
+              </button>
+            </>
+          ) : (
+            <div className="grid grid-cols-[minmax(0,41%)_minmax(0,1fr)] gap-1.5 sm:gap-2 xl:flex xl:flex-row xl:items-center w-full xl:w-auto">
+              <button
+                type="button"
+                onClick={() => setViewMode('week')}
+                className="w-full xl:w-auto h-8 px-2 sm:px-3 rounded-full inline-flex items-center justify-center text-[0.6875rem] sm:text-xs font-semibold tabular-nums whitespace-nowrap m3-transition bg-m3-surface-high text-m3-on-variant hover:text-m3-on-surface"
+              >
+                Theo tuần
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('month');
+                  const info = getWeekInfoFromKey(selectedWeekKey);
+                  if (onSelectYear && info.year !== selectedYear) {
+                    onSelectYear(info.year);
+                  }
+                  if (info.month !== selectedMonth) {
+                    onSelectMonth(info.month);
+                  }
+                }}
+                className="w-full xl:w-auto h-8 px-2 sm:px-3 rounded-full inline-flex items-center justify-center text-[0.6875rem] sm:text-xs font-semibold tabular-nums whitespace-nowrap m3-transition bg-m3-primary-container text-m3-on-primary-container ring-1 ring-m3-primary/30"
+              >
+                Tổng hợp điểm danh tháng
+              </button>
+            </div>
+          )}
+
+          {/* Week / Month stepper */}
+          {viewMode === 'week' ? (
+            <>
+              <div className="w-full xl:w-auto inline-flex items-center justify-between rounded-full bg-m3-surface-high p-0.5 h-8 min-w-0 shrink-0">
+                <button
+                  type="button"
+                  disabled={weekInfo.year <= MIN_YEAR && weekInfo.month <= 1}
+                  onClick={() => {
+                    const prevYear = weekInfo.month === 1 ? weekInfo.year - 1 : weekInfo.year;
+                    if (prevYear < MIN_YEAR) return;
+                    const prevMonth = weekInfo.month === 1 ? 12 : weekInfo.month - 1;
+                    onSelectYear?.(prevYear);
+                    onSelectMonth(prevMonth);
+                    const monthWeeks = getWeeksInMonth(prevYear, prevMonth);
+                    if (monthWeeks.length > 0) {
+                      onSelectWeekKey(monthWeeks[0].weekKey);
+                    }
+                  }}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-full text-m3-on-surface hover:bg-m3-surface-highest active:scale-95 disabled:opacity-35 disabled:pointer-events-none m3-transition shrink-0"
+                  aria-label="Tháng trước"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="flex-1 min-w-0 px-0.5 sm:px-2 text-[0.6875rem] sm:text-xs font-semibold text-m3-on-surface tabular-nums whitespace-nowrap text-center select-none">
+                  T{weekInfo.month}/{weekInfo.year}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextYear = weekInfo.month === 12 ? weekInfo.year + 1 : weekInfo.year;
+                    const nextMonth = weekInfo.month === 12 ? 1 : weekInfo.month + 1;
+                    onSelectYear?.(nextYear);
+                    onSelectMonth(nextMonth);
+                    const monthWeeks = getWeeksInMonth(nextYear, nextMonth);
+                    if (monthWeeks.length > 0) {
+                      onSelectWeekKey(monthWeeks[0].weekKey);
+                    }
+                  }}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-full text-m3-on-surface hover:bg-m3-surface-highest active:scale-95 m3-transition shrink-0"
+                  aria-label="Tháng sau"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="w-full xl:w-auto inline-flex items-center justify-between rounded-full bg-m3-surface-high p-0.5 h-8 min-w-0 shrink-0">
+                <button
+                  type="button"
+                  disabled={getWeekInfoFromKey(shiftWeekKey(selectedWeekKey, -1)).year < MIN_YEAR}
+                  onClick={() => {
+                    const prevWk = shiftWeekKey(selectedWeekKey, -1);
+                    if (getWeekInfoFromKey(prevWk).year < MIN_YEAR) return;
+                    onSelectWeekKey(prevWk);
+                  }}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-full text-m3-on-surface hover:bg-m3-surface-highest active:scale-95 disabled:opacity-35 disabled:pointer-events-none m3-transition shrink-0"
+                  aria-label="Tuần trước"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="flex-1 min-w-0 px-0.5 sm:px-2 text-[0.6875rem] sm:text-xs font-semibold text-m3-on-surface tabular-nums whitespace-nowrap text-center select-none">
+                  {(() => {
+                    const fmtShort = (d: Date) =>
+                      `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+                    const fmtFull = (d: Date) =>
+                      `${fmtShort(d)}/${String(d.getFullYear()).slice(-2)}`;
+                    return (
+                      <>
+                        <span className="sm:hidden">
+                          {fmtShort(weekInfo.startDate)} – {fmtShort(weekInfo.endDate)}
+                        </span>
+                        <span className="hidden sm:inline">
+                          {fmtFull(weekInfo.startDate)} – {fmtFull(weekInfo.endDate)}
+                        </span>
+                      </>
+                    );
+                  })()}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSelectWeekKey(shiftWeekKey(selectedWeekKey, 1))}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-full text-m3-on-surface hover:bg-m3-surface-highest active:scale-95 m3-transition shrink-0"
+                  aria-label="Tuần sau"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="inline-flex items-center justify-between rounded-full bg-m3-surface-high p-0.5 h-8 w-full xl:w-auto min-w-0 max-w-full">
+              <button
+                type="button"
+                disabled={selectedYear <= MIN_YEAR && selectedMonth <= 1}
+                onClick={() => {
+                  if (selectedMonth === 1) {
+                    if (selectedYear <= MIN_YEAR) return;
+                    onSelectYear?.(selectedYear - 1);
+                    onSelectMonth(12);
+                  } else {
+                    onSelectMonth(selectedMonth - 1);
+                  }
+                }}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-full text-m3-on-surface hover:bg-m3-surface-highest active:scale-95 disabled:opacity-35 disabled:pointer-events-none m3-transition shrink-0"
+                aria-label="Tháng trước"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="flex-1 min-w-0 px-2 sm:px-3 text-[0.6875rem] sm:text-xs font-semibold text-m3-on-surface tabular-nums whitespace-nowrap select-none text-center">
+                {formatMonthYearLabel(selectedYear, selectedMonth)}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedMonth === 12) {
+                    onSelectYear?.(selectedYear + 1);
+                    onSelectMonth(1);
+                  } else {
+                    onSelectMonth(selectedMonth + 1);
+                  }
+                }}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-full text-m3-on-surface hover:bg-m3-surface-highest active:scale-95 m3-transition shrink-0"
+                aria-label="Tháng sau"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {isViewer && (
+          <div className="flex items-center gap-2 rounded-xl bg-m3-tertiary-container px-3 py-2 text-[0.65rem] text-m3-on-tertiary-container">
+            <Lock className="w-3 h-3 shrink-0" />
+            <span>
+              <strong>Chỉ xem</strong> — Tài khoản của bạn chỉ có quyền xem dữ liệu, không thể chỉnh sửa điểm danh.
+            </span>
+          </div>
+        )}
+
+        {isLeader && hasAnyReadOnly && (
+          <div className="flex items-center gap-2 rounded-xl bg-m3-tertiary-container px-3 py-2 text-[0.65rem] text-m3-on-tertiary-container">
+            <Lock className="w-3 h-3 shrink-0" />
+            <span>
+              {isViewFullyReadOnly ? (
+                <>
+                  <strong>Chỉ xem</strong> — Bạn chỉ có quyền điểm danh cho:{' '}
+                  <strong>{assignedGroups.length > 0 ? assignedGroups.join(', ') : 'Chưa phân tổ'}</strong>.
+                </>
+              ) : (
+                <>
+                  Các tổ ngoài <strong>{assignedGroups.join(', ')}</strong> bị khóa ở chế độ <strong>Chỉ xem</strong>.
+                </>
+              )}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {viewMode === 'week' && workspaceId && selfCheckinSession && (
+        <SelfCheckinReviewBar
+          workspaceId={workspaceId}
+          weekKey={selectedWeekKey}
+          weekLabel={weekInfo.label}
+          isAdmin={isAdmin}
+          isLeader={isLeader}
+          canEditGroup={canEditGroup}
+          session={selfCheckinSession}
+          onSaveSession={onSaveSelfCheckinSession}
+        />
+      )}
+
+      {workspaceId && (isAdmin || isLeader) && (
+        <ActivitiesManagerBar
+          workspaceId={workspaceId}
+          adminUid={adminUid}
+          isAdmin={isAdmin}
+          isLeader={isLeader}
+          groups={groups}
+          canEditGroup={canEditGroup}
+          onToast={onToast}
+        />
+      )}
+
+      {viewMode === 'week' && weeklyTargetPills.length > 0 && (
+        <div className="rounded-xl bg-m3-surface border border-m3-outline-variant/45 px-2.5 sm:px-3 py-2 space-y-1.5 min-w-0 max-w-full">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
+            {weeklyTargetPills.map((pill) => {
+              const met = pill.actual >= pill.target;
+              const scopeText =
+                groupFilter !== 'ALL' ? `tổ ${groupFilter}` : 'toàn phòng nhóm';
+              return (
+                <span
+                  key={pill.key}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[0.6875rem] font-semibold tabular-nums border max-w-full whitespace-nowrap ${
+                    met
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/70'
+                      : 'bg-m3-surface-low text-m3-on-surface border-m3-outline-variant/60'
+                  }`}
+                  title={`${pill.label} (${scopeText}) — ${weekInfo.label}: đạt được ${pill.actual} / mục tiêu ${pill.target} (nguồn: ${pill.source}).`}
+                >
+                  <span className="text-m3-on-variant font-medium">{pill.shortLabel}:</span>
+                  <span className="inline-flex items-center">
+                    <strong className="font-bold text-m3-on-surface tabular-nums">
+                      {pill.actual}
+                    </strong>
+                    <span className="text-m3-on-variant/60">/</span>
+                    <span className="font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
+                      {pill.target}
+                    </span>
+                  </span>
+                </span>
+              );
+            })}
+          </div>
+          <p className="text-[0.65rem] text-m3-on-variant/85 leading-snug break-words min-w-0">
+            Ghi chú: Đây là{' '}
+            <span className="font-semibold text-m3-on-surface">số đạt được</span>{' '}
+            so với{' '}
+            <span className="font-semibold text-amber-600 dark:text-amber-400">
+              mục tiêu tuần
+            </span>
+            {groupFilter !== 'ALL' ? ` · Đang lọc theo tổ ${groupFilter}.` : ''}
+          </p>
+        </div>
+      )}
+
+      {/* Empty state */}
+      {filteredMembers.length === 0 ? (
+        <div className="bg-m3-surface-low rounded-xl sm:rounded-2xl p-6 sm:p-10 text-center">
+          <p className="text-sm font-medium text-m3-on-surface">
+            Chưa có thành viên nào phù hợp bộ lọc.
+          </p>
+          <p className="mt-1 text-xs text-m3-on-variant">
+            Hãy thử đổi Tổ lọc, xóa từ khóa tìm kiếm hoặc thêm thành viên mới ở tab Thành viên.
+          </p>
+        </div>
+      ) : viewMode === 'week' ? (
+        <div className="grid grid-cols-1 min-[340px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-1.5 sm:gap-3 min-w-0 items-stretch">
+          {MEETINGS.map((mt) => {
+            const totalMembersCount = filteredMembers.length;
+            const checkedCount = meetingTotals[mt.key] ?? 0;
+            const isDone = checkedCount > 0;
+            const pct = totalMembersCount > 0 ? Math.min(100, Math.round((checkedCount / totalMembersCount) * 100)) : 0;
+
+            return (
+              <button
+                key={mt.key}
+                type="button"
+                onClick={() => setActiveMeeting(mt)}
+                className={`group text-left rounded-xl sm:rounded-2xl p-2.5 sm:p-4 flex flex-col justify-between h-full gap-1.5 sm:gap-3 m3-transition active:scale-[0.98] min-w-0 shadow-sm ${
+                  isDone
+                    ? 'bg-m3-surface-lowest dark:bg-m3-surface ring-1 ring-m3-primary/35 hover:ring-m3-primary'
+                    : 'bg-m3-surface-lowest dark:bg-m3-surface ring-1 ring-m3-outline-variant/50 hover:ring-m3-primary/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <h3 className="text-[clamp(0.75rem,3.3vw,0.95rem)] sm:text-base font-bold text-m3-on-surface leading-tight sm:leading-snug group-hover:text-m3-primary m3-transition break-words [overflow-wrap:anywhere]">
+                    {mt.label}
+                  </h3>
+                </div>
+
+                <div className="space-y-1.5 sm:space-y-2 min-w-0">
+                  <div className="flex items-baseline justify-between gap-1 flex-wrap min-w-0">
+                    <div className="flex items-baseline gap-0.5 sm:gap-1 min-w-0 flex-wrap">
+                      <span
+                        className={`text-[clamp(1.15rem,5vw,1.875rem)] font-bold tabular-nums leading-none ${
+                          isDone ? 'text-m3-primary' : 'text-m3-on-variant/75'
+                        }`}
+                      >
+                        {checkedCount}
+                      </span>
+                      <span className="text-[clamp(0.625rem,2.5vw,0.75rem)] text-m3-on-variant font-medium tabular-nums break-words">
+                        / {totalMembersCount}
+                        <span className="hidden sm:inline"> người</span>
+                      </span>
+                    </div>
+                    <span className="text-[clamp(0.625rem,2.5vw,0.75rem)] font-semibold text-m3-primary inline-flex items-center gap-0.5 opacity-85 group-hover:translate-x-0.5 m3-transition shrink-0">
+                      <span className="sm:hidden">{isViewer ? 'Xem' : 'Chọn'}</span>
+                      <span className="hidden sm:inline">{isViewer ? 'Xem' : 'Điểm danh'}</span>
+                      <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+                    </span>
+                  </div>
+
+                  <div className="w-full h-1.5 rounded-full bg-m3-surface-high overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        isDone ? 'bg-m3-primary' : 'bg-m3-outline-variant/40'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+
+          {/* 8th Card: Báp-têm (auto-synced with MembersTab, StatsTab & TargetsTab) */}
+          {(() => {
+            const monthPrefix = `${weekInfo.year}-${String(weekInfo.month).padStart(2, '0')}`;
+            const bapCount = members.filter((m) => {
+              if (groupFilter !== 'ALL' && m.group !== groupFilter) return false;
+              return (m.baptismDate || '').startsWith(monthPrefix);
+            }).length;
+            const hasBap = bapCount > 0;
+            return (
+              <button
+                type="button"
+                onClick={() => setBaptismModalOpen(true)}
+                className={`group text-left rounded-xl sm:rounded-2xl p-2.5 sm:p-4 flex flex-col justify-between gap-1.5 sm:gap-3 m3-transition active:scale-[0.98] min-w-0 shadow-sm ${
+                  hasBap
+                    ? 'bg-sky-50/70 dark:bg-sky-950/25 ring-1 ring-sky-500/40 hover:ring-sky-500'
+                    : 'bg-m3-surface-lowest dark:bg-m3-surface ring-1 ring-m3-outline-variant/50 hover:ring-sky-500/50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                  <h3 className="text-[clamp(0.75rem,3.3vw,0.95rem)] sm:text-base font-bold text-m3-on-surface leading-tight sm:leading-snug group-hover:text-sky-700 dark:group-hover:text-sky-300 m3-transition break-words min-w-0">
+                    Báp-têm
+                  </h3>
+                  <Droplets className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                </div>
+
+                <div className="space-y-1 sm:space-y-2 min-w-0">
+                  <div className="flex items-baseline justify-between gap-1 flex-wrap min-w-0">
+                    <div className="flex items-baseline gap-0.5 sm:gap-1 min-w-0 flex-wrap">
+                      <span
+                        className={`text-[clamp(1.15rem,5vw,1.875rem)] font-bold tabular-nums leading-none ${
+                          hasBap ? 'text-sky-700 dark:text-sky-300' : 'text-m3-on-variant/75'
+                        }`}
+                      >
+                        {bapCount}
+                      </span>
+                      <span className="text-[clamp(0.625rem,2.5vw,0.75rem)] text-m3-on-variant font-medium break-words">
+                        <span className="sm:hidden">(T{weekInfo.month}/{weekInfo.year})</span>
+                        <span className="hidden sm:inline">người (T{weekInfo.month}/{weekInfo.year})</span>
+                      </span>
+                    </div>
+                    <span className="text-[clamp(0.625rem,2.5vw,0.75rem)] font-semibold text-sky-700 dark:text-sky-300 inline-flex items-center gap-0.5 opacity-85 group-hover:translate-x-0.5 m3-transition shrink-0">
+                      <span className="sm:hidden">{isViewer || !onSaveMember ? 'Xem' : 'Thêm'}</span>
+                      <span className="hidden sm:inline">{isViewer || !onSaveMember ? 'Xem' : 'Thêm / Xem'}</span>
+                      <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+                    </span>
+                  </div>
+                  <div className="text-[0.6rem] sm:text-[0.65rem] text-m3-on-variant line-clamp-1">
+                    <span className="sm:hidden">Đồng bộ tự động</span>
+                    <span className="hidden sm:inline">Tự đồng bộ sang Thành viên &amp; Thống kê</span>
+                  </div>
+                </div>
+              </button>
+            );
+          })()}
+        </div>
+      ) : (
+        /* Month Overview Matrix (select any week to jump directly into editing) */
+        <div className="bg-m3-surface-low rounded-2xl overflow-hidden">
+          <div className="px-4 py-3.5 border-b border-m3-outline-variant/60 flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-2">
+            <h3 className="text-sm font-semibold text-m3-on-surface">
+              Tổng hợp điểm danh {formatMonthYearLabel(selectedYear, selectedMonth)}
+            </h3>
+            <div className="flex items-center justify-between sm:justify-end gap-2">
+              <span className="text-[0.65rem] sm:text-xs text-m3-on-variant">
+                {showMonthDetail
+                  ? 'PA · CN · TG · TN · BC (xanh = tham gia)'
+                  : 'Nhấn vào tên hoặc ô tuần để xem chi tiết 5 buổi'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowMonthDetail((v) => !v)}
+                aria-pressed={showMonthDetail}
+                className={`shrink-0 inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-full text-xs font-semibold m3-transition active:scale-95 ${
+                  showMonthDetail
+                    ? 'bg-m3-primary-container text-m3-on-primary-container'
+                    : 'bg-m3-surface-high text-m3-on-surface hover:bg-m3-primary-container/60'
+                }`}
+              >
+                <ListChecks className="w-4 h-4" />
+                {showMonthDetail ? 'Thu gọn' : 'Hiện chi tiết'}
+              </button>
+            </div>
+          </div>
+          <div className="w-full overflow-x-auto scroll-smooth-x">
+            <table className="w-full border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr className="bg-m3-surface border-b border-m3-outline-variant/60">
+                  <th
+                    className={`${
+                      displayPrefs.stickyFirstCol
+                        ? 'sticky left-0 z-10'
+                        : ''
+                    } bg-m3-surface text-left font-semibold ${
+                      displayPrefs.compactMobile
+                        ? 'px-2.5 py-2 min-w-[112px] max-w-[160px]'
+                        : 'px-3 py-2.5 min-w-[120px] max-w-[176px] sm:min-w-[160px] sm:max-w-[220px]'
+                    } landscape:max-lg:min-w-[112px] landscape:max-lg:max-w-[150px] landscape:max-lg:px-2 border-r border-m3-outline-variant/50 text-m3-on-surface`}
+                  >
+                    Họ và tên
+                  </th>
+                  {monthWeeks.map((w, idx) => (
+                    <th
+                      key={w.weekKey}
+                      className={`text-center px-1 sm:px-2 py-2 landscape:max-lg:px-0.5 landscape:max-lg:py-1.5 border-r border-m3-outline-variant/40 ${
+                        showMonthDetail
+                          ? 'min-w-[140px] sm:min-w-[154px] landscape:max-lg:min-w-[126px]'
+                          : 'min-w-[92px] sm:min-w-[118px] landscape:max-lg:min-w-[82px]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectWeekKey(w.weekKey);
+                          setViewMode('week');
+                        }}
+                        className="min-h-[40px] landscape:max-lg:min-h-[36px] inline-flex flex-col items-center justify-center rounded-2xl px-2 sm:px-3 py-1 hover:bg-m3-primary-container/60 m3-transition"
+                      >
+                        <span className="text-xs font-semibold text-m3-primary whitespace-nowrap">
+                          Tuần {idx + 1}
+                        </span>
+                        <span className="text-[0.6rem] font-mono tabular-nums text-m3-on-variant whitespace-nowrap leading-tight">
+                          {formatDateVN(w.startDate)}
+                        </span>
+                        <span className="text-[0.6rem] font-mono tabular-nums text-m3-on-variant whitespace-nowrap leading-tight">
+                          {formatDateVN(w.endDate)}
+                        </span>
+                      </button>
+                    </th>
+                  ))}
+                  <th className="text-center font-semibold px-2 sm:px-3 py-2 text-xs text-m3-on-surface min-w-[64px] sm:min-w-[78px]">
+                    Tổng buổi
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-m3-outline-variant/40">
+                {filteredMembers.map((member) => {
+                  let monthTotal = 0;
+                  const defaultWeekKey =
+                    monthWeeks.find((w) => w.weekKey === selectedWeekKey)?.weekKey ??
+                    monthWeeks[0]?.weekKey ??
+                    selectedWeekKey;
+                  return (
+                    <tr key={member.id} className="hover:bg-m3-surface/60 m3-transition">
+                      <td
+                        className={`${
+                          displayPrefs.stickyFirstCol
+                            ? 'sticky left-0 z-10'
+                            : ''
+                        } bg-m3-surface-low ${
+                          displayPrefs.compactMobile ? 'px-2 py-1.5' : 'px-2.5 sm:px-3 py-2'
+                        } min-w-[112px] max-w-[176px] sm:max-w-[220px] landscape:max-lg:min-w-[112px] landscape:max-lg:max-w-[150px] landscape:max-lg:px-1.5 border-r border-m3-outline-variant/40`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setDetailModal({ member, weekKey: defaultWeekKey })}
+                          className="w-full min-w-0 text-left rounded-xl px-1.5 py-1 hover:bg-m3-primary-container/45 active:scale-[0.99] m3-transition"
+                          title={`Xem chi tiết điểm danh của ${member.fullName}`}
+                        >
+                          <div className="font-medium text-m3-on-surface leading-tight text-xs sm:text-sm landscape:max-lg:text-[clamp(12px,2.2vw,14px)] flex items-start gap-1 flex-wrap">
+                            <span className="line-clamp-2 break-words min-w-0">
+                              {member.fullName}
+                            </span>
+                            {isStarAuxiliaryMember(member) && (
+                              <span
+                                title="Trẻ em — không cộng vào mục tiêu tuần/tháng hay báo cáo gửi Hội Thánh"
+                                className="inline-flex items-center rounded px-1.5 py-0.5 text-[0.6rem] font-semibold leading-none bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 shrink-0"
+                              >
+                                Trẻ em
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[0.65rem] sm:text-xs text-m3-on-variant truncate landscape:max-lg:hidden">
+                            {member.group} · {member.category}
+                          </div>
+                        </button>
+                      </td>
+                      {monthWeeks.map((w) => {
+                        const cnt = countCoreFiveMeetings(attendance[w.weekKey]?.records[member.id]);
+                        monthTotal += cnt;
+                        return (
+                          <td
+                            key={w.weekKey}
+                            className="text-center px-1 py-1.5 border-r border-m3-outline-variant/40"
+                          >
+                            {showMonthDetail ? (
+                              <button
+                                type="button"
+                                onClick={() => setDetailModal({ member, weekKey: w.weekKey })}
+                                className="w-full rounded-2xl px-1 py-1 hover:bg-m3-surface-high m3-transition active:scale-95"
+                                title={`Xem chi tiết ${member.fullName} · ${formatDateVN(w.startDate)}–${formatDateVN(w.endDate)}`}
+                              >
+                                <div className="flex items-center justify-center gap-0.5">
+                                  {CORE_FIVE_MEETING_SPECS.map((item) => {
+                                    const on = isAttending(
+                                      attendance[w.weekKey]?.records[member.id] ?? 0,
+                                      item.bit,
+                                    );
+                                    return (
+                                      <span
+                                        key={item.key}
+                                        title={`${item.label}: ${on ? 'Đã tham gia' : 'Vắng'}`}
+                                        className={`inline-flex items-center justify-center rounded-md px-1 py-0.5 text-[0.6rem] font-bold leading-none ${
+                                          on
+                                            ? 'bg-emerald-500 text-white ring-1 ring-emerald-400/70 shadow-sm'
+                                            : 'bg-red-100 text-red-800 dark:bg-red-500/25 dark:text-red-200'
+                                        }`}
+                                      >
+                                        {MEETING_ABBR[item.key]}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                                <div className="mt-0.5 font-mono text-[0.6rem] tabular-nums text-m3-on-variant">
+                                  {cnt}/5
+                                </div>
+                              </button>
+                            ) : (
+                            <button
+                              type="button"
+                              onClick={() => setDetailModal({ member, weekKey: w.weekKey })}
+                              className={`min-h-[34px] min-w-[52px] px-2.5 rounded-full font-mono text-xs tabular-nums m3-transition active:scale-95 ${
+                                cnt === 5
+                                  ? 'font-bold bg-m3-primary-container/75 text-m3-on-primary-container hover:bg-m3-primary-container'
+                                  : cnt >= 3
+                                  ? 'font-semibold text-m3-on-surface hover:bg-m3-surface-high'
+                                  : cnt === 0
+                                  ? 'text-m3-on-variant/45 hover:bg-m3-surface-high hover:text-m3-on-surface'
+                                  : 'text-m3-on-surface hover:bg-m3-surface-high'
+                              }`}
+                              title={`Xem chi tiết ${member.fullName} · ${formatDateVN(w.startDate)}–${formatDateVN(w.endDate)}`}
+                            >
+                              {cnt}/5
+                            </button>
+                            )}
+                          </td>
+                        );
+                      })}
+                      <td className="text-center px-3 py-2.5 font-mono text-xs font-semibold tabular-nums text-m3-primary">
+                        {monthTotal}/{monthWeeks.length * 5}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Pending Attendance Confirmation Bar (Xác nhận & Lưu / Hoàn lại) */}
+      {pendingCount > 0 && (
+        <div
+          role="region"
+          aria-label="Xác nhận lưu điểm danh"
+          className="print-hidden fixed bottom-[82px] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md"
+        >
+          <div className="flex items-center justify-between gap-2 rounded-full bg-m3-on-surface text-m3-surface-lowest pl-4 pr-2 py-2 shadow-xl">
+            <span className="text-xs sm:text-sm font-medium truncate min-w-0">
+              {pendingCount} người chưa lưu
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={committing}
+                onClick={handleRevertPending}
+                className="min-h-[36px] inline-flex items-center gap-1 rounded-full bg-white/15 hover:bg-white/25 px-3 text-xs font-semibold text-white disabled:opacity-50 m3-transition whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5 stroke-[2.2]" />
+                <span>Hoàn lại</span>
+              </button>
+              <button
+                type="button"
+                disabled={committing}
+                onClick={() => void handleConfirmPending()}
+                className="min-h-[36px] inline-flex items-center gap-1 rounded-full bg-m3-primary hover:bg-m3-primary-hover px-3.5 text-xs font-semibold text-m3-on-primary disabled:opacity-60 m3-transition whitespace-nowrap"
+              >
+                {committing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Check className="w-3.5 h-3.5 stroke-[2.75] shrink-0" />
+                )}
+                <span>{committing ? 'Đang lưu...' : 'Xác nhận'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Transient Floating Undo Bar in Mobile Thumb Zone */}
+      {pendingCount === 0 && onUndoAttendance && showUndoBar && lastAction && undoCount > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="print-hidden fixed bottom-[82px] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md"
+        >
+          <div className="flex items-center justify-between gap-2.5 rounded-full bg-m3-on-surface text-m3-surface-lowest pl-4 pr-2 py-2 shadow-lg">
+            <span className="text-xs sm:text-sm truncate min-w-0">
+              {lastAction.label}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleUndo()}
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded-full bg-m3-primary-container px-3.5 text-xs font-semibold text-m3-on-primary-container hover:brightness-95 m3-transition whitespace-nowrap"
+              >
+                <Undo2 className="w-3.5 h-3.5 stroke-[2.2]" />
+                <span>Hoàn tác</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowUndoBar(false)}
+                aria-label="Đóng thanh hoàn tác"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full opacity-75 hover:opacity-100 m3-transition"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {viewMode === 'month' && (
+        <FloatingQuickSearch
+          query={searchQuery}
+          onChangeQuery={setSearchQuery}
+          matchCount={filteredMembers.length}
+          placeholder="Tìm nhanh họ tên..."
+        />
+      )}
+      <MeetingCheckinModal
+        open={Boolean(activeMeeting)}
+        meeting={activeMeeting}
+        weekLabel={weekInfo.shortLabel}
+        members={activeMonthMembers}
+        groups={sortedGroups}
+        initialGroupFilter={groupFilter}
+        savedRecords={weekDoc?.records ?? {}}
+        canEditGroup={canEditGroup}
+        isViewer={isViewer}
+        onUndo={onUndoAttendance ? () => void handleUndo() : undefined}
+        undoCount={undoCount}
+        lastActionLabel={lastAction?.label}
+        onCopyPreviousWeek={() => onCopyPreviousWeek(selectedWeekKey)}
+        onClose={() => setActiveMeeting(null)}
+        onSave={async (pendingRecords) => {
+          if (onCommitAttendance) {
+            await onCommitAttendance(selectedWeekKey, pendingRecords);
+          } else if (activeMeeting) {
+            Object.entries(pendingRecords).forEach(([mid, nextMask]) => {
+              const prevMask = weekDoc?.records[mid] ?? 0;
+              if (isAttending(prevMask, activeMeeting.bit) !== isAttending(nextMask, activeMeeting.bit)) {
+                onToggleAttendance(selectedWeekKey, mid, activeMeeting.bit);
+              }
+            });
+          }
+        }}
+      />
+      <BaptismCheckinModal
+        open={baptismModalOpen}
+        onClose={() => setBaptismModalOpen(false)}
+        year={weekInfo.year}
+        month={weekInfo.month}
+        weekLabel={weekInfo.shortLabel}
+        members={members}
+        groups={sortedGroups}
+        initialGroupFilter={groupFilter}
+        isViewer={isViewer}
+        onSaveMember={onSaveMember}
+      />
+
+      {detailModal && (() => {
+        const { member, weekKey } = detailModal;
+        const activeWeek =
+          monthWeeks.find((w) => w.weekKey === weekKey) ??
+          getWeekInfoFromKey(weekKey);
+        const mask = attendance[weekKey]?.records[member.id] ?? 0;
+        const achievedCount = countCoreFiveMeetings(mask);
+        const pct = Math.round((achievedCount / 5) * 100);
+        const monthAchieved = monthWeeks.reduce(
+          (sum, w) => sum + countCoreFiveMeetings(attendance[w.weekKey]?.records[member.id]),
+          0,
+        );
+
+        return (
+          <div
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/45 backdrop-blur-[2px] p-0 sm:p-3 [@media(max-height:500px)]:p-0"
+            onClick={() => setDetailModal(null)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Chi tiết điểm danh ${member.fullName}`}
+              className="w-full h-full sm:w-[95vw] sm:max-w-5xl sm:h-[92dvh] [@media(max-height:500px)]:!w-full [@media(max-height:500px)]:!max-w-none [@media(max-height:500px)]:!h-full flex flex-col overflow-hidden rounded-none sm:rounded-3xl [@media(max-height:500px)]:!rounded-none bg-m3-surface-low text-m3-on-surface shadow-2xl border border-m3-outline-variant/50"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="shrink-0 flex items-start justify-between gap-3 [@media(max-height:500px)]:hidden bg-m3-surface border-b border-m3-outline-variant/50 px-3 sm:px-5 py-2.5 sm:py-4 pt-[max(0.625rem,env(safe-area-inset-top))] [@media(max-height:500px)]:!py-1.5 [@media(max-height:500px)]:!pt-1.5 [@media(max-height:500px)]:pl-[max(0.75rem,env(safe-area-inset-left))]">
+                <div className="min-w-0">
+                  <h2 className="text-base font-bold text-m3-on-surface leading-snug truncate">
+                    {member.fullName}
+                  </h2>
+                  <p className="text-xs text-m3-on-variant mt-0.5 truncate">
+                    {member.group} · {member.category} · {formatMonthYearLabel(selectedYear, selectedMonth)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailModal(null)}
+                  className="w-10 h-10 -mr-1 flex items-center justify-center rounded-full bg-m3-surface-high text-m3-on-surface hover:bg-m3-surface-highest m3-transition shrink-0"
+                  aria-label="Đóng"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto px-2 sm:px-5 py-2.5 sm:py-4 space-y-2.5 sm:space-y-4 [@media(max-height:500px)]:flex [@media(max-height:500px)]:flex-row-reverse [@media(max-height:500px)]:space-y-0 [@media(max-height:500px)]:gap-2 [@media(max-height:500px)]:!py-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+                {/* Quick summary of selected week */}
+                <div
+                  className={`rounded-2xl p-2.5 sm:p-3.5 space-y-1.5 sm:space-y-2 [@media(max-height:500px)]:w-[170px] [@media(max-height:500px)]:shrink-0 [@media(max-height:500px)]:self-start [@media(max-height:500px)]:sticky [@media(max-height:500px)]:top-0 ${
+                    achievedCount === 5
+                      ? 'bg-m3-primary-container text-m3-on-primary-container'
+                      : 'bg-m3-surface text-m3-on-surface border border-m3-outline-variant/45'
+                  }`}
+                >
+                  <div className="hidden [@media(max-height:500px)]:block relative pr-8">
+                    <button type="button" onClick={() => setDetailModal(null)} aria-label="Đóng" className="absolute -top-1 -right-1 w-8 h-8 flex items-center justify-center rounded-full bg-m3-surface-high text-m3-on-surface"><X className="w-4 h-4" /></button>
+                    <div className="text-sm font-bold leading-tight">{member.fullName}</div>
+                    <div className="text-[0.65rem] opacity-80">{member.group} · {member.category}</div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-bold tabular-nums">
+                        Tuần đang chọn: Đạt {achievedCount}/5 buổi
+                      </div>
+                      <div className="text-[0.6875rem] tabular-nums mt-0.5 opacity-80">
+                        {formatDateVN(activeWeek.startDate)} – {formatDateVN(activeWeek.endDate)} · Cả tháng {monthAchieved}/{monthWeeks.length * 5}
+                      </div>
+                    </div>
+                    <span className="text-sm font-bold tabular-nums px-2.5 py-1 rounded-full bg-m3-primary text-m3-on-primary">
+                      {pct}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full overflow-hidden bg-black/10 dark:bg-white/15">
+                    <div className="h-full rounded-full bg-m3-primary m3-transition" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+
+                {/* Matrix: 5 meetings (rows, sticky left) x weeks (columns) */}
+                <div className="rounded-2xl bg-m3-surface border border-m3-outline-variant/45 overflow-hidden [@media(max-height:500px)]:flex-1 [@media(max-height:500px)]:min-w-0 [@media(max-height:500px)]:self-start">
+                  <div className="overflow-x-auto scroll-smooth-x">
+                    <table className="w-full border-collapse text-xs sm:text-sm [@media(max-height:500px)]:text-[0.65rem] [@media(max-height:500px)]:table-fixed">
+                      <thead>
+                        <tr className="border-b border-m3-outline-variant/50">
+                          <th className="sticky left-0 z-10 bg-m3-surface text-left font-semibold px-2 sm:px-3 py-2 sm:py-2.5 min-w-[84px] sm:min-w-[110px] [@media(max-height:500px)]:!min-w-0 [@media(max-height:500px)]:!w-[96px] [@media(max-height:500px)]:!px-1 border-r border-m3-outline-variant/50">
+                            Hạng mục
+                          </th>
+                          {monthWeeks.map((w, idx) => {
+                            const isSel = w.weekKey === weekKey;
+                            return (
+                              <th key={w.weekKey} className="px-1 py-1.5 min-w-[72px] sm:min-w-[96px] [@media(max-height:500px)]:!min-w-0 [@media(max-height:500px)]:!px-0.5 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailModal({ member, weekKey: w.weekKey })}
+                                  className={`w-full rounded-xl px-1 sm:px-2 py-1 sm:py-1.5 m3-transition ${
+                                    isSel
+                                      ? 'bg-m3-primary text-m3-on-primary shadow-sm'
+                                      : 'bg-m3-surface-high text-m3-on-variant hover:bg-m3-surface-highest'
+                                  }`}
+                                >
+                                  <div className="text-xs font-semibold whitespace-nowrap">Tuần {idx + 1}</div>
+                                  <div className="text-[0.6rem] font-mono tabular-nums opacity-80 whitespace-nowrap">
+                                    {formatDateVN(w.startDate)}
+                                  </div>
+                                </button>
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-m3-outline-variant/35">
+                        {CORE_FIVE_MEETING_SPECS.map((item) => (
+                          <tr key={item.key}>
+                            <td className="sticky left-0 z-10 bg-m3-surface px-2 sm:px-3 py-2 sm:py-2.5 [@media(max-height:500px)]:!px-1 [@media(max-height:500px)]:!text-[0.6rem] [@media(max-height:500px)]:!whitespace-normal [@media(max-height:500px)]:!leading-tight [@media(max-height:500px)]:!py-1.5 text-xs sm:text-sm font-medium whitespace-nowrap border-r border-m3-outline-variant/50">
+                              {item.label}
+                            </td>
+                            {monthWeeks.map((w) => {
+                              const on = isAttending(attendance[w.weekKey]?.records[member.id] ?? 0, item.bit);
+                              return (
+                                <td key={w.weekKey} className="px-1 py-1 sm:px-1.5 sm:py-1.5 text-center">
+                                  {on ? (
+                                    <span className="inline-flex items-center justify-center gap-1 [@media(max-height:500px)]:!gap-0.5 w-full rounded-lg bg-emerald-500 text-white dark:bg-emerald-500 dark:text-white ring-2 ring-emerald-400/60 shadow-sm px-2 py-1.5 [@media(max-height:500px)]:!px-0.5 [@media(max-height:500px)]:!py-1 [@media(max-height:500px)]:!text-[0.6rem] text-xs font-bold whitespace-nowrap">
+                                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                      Có
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center justify-center gap-1 w-full rounded-lg bg-red-50 text-red-700 dark:bg-red-500/15 dark:text-red-200 px-2 py-1.5 [@media(max-height:500px)]:!px-0.5 [@media(max-height:500px)]:!py-1 [@media(max-height:500px)]:!text-[0.6rem] text-xs font-medium whitespace-nowrap">
+                                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                                      Vắng
+                                    </span>
+                                  )}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                        <tr className="bg-m3-surface-low">
+                          <td className="sticky left-0 z-10 bg-m3-surface-low px-3 py-2.5 font-bold border-r border-m3-outline-variant/50">
+                            Tổng
+                          </td>
+                          {monthWeeks.map((w) => (
+                            <td key={w.weekKey} className="px-1.5 py-2.5 text-center font-mono font-bold tabular-nums text-m3-primary">
+                              {countCoreFiveMeetings(attendance[w.weekKey]?.records[member.id])}/5
+                            </td>
+                          ))}
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+};
