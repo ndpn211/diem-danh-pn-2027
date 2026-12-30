@@ -1256,17 +1256,7 @@ function AppContent() {
                   return { saved: pulledMembers.length, deactivated: 0, deleted: toDeleteIds.length };
                 }
               }
-              // Deactivate any active member not present in the deduplicated TẠO MÃ ĐỊNH DANH pull
-              const toDeactivate = store.members.filter(
-                (m) => m.isActive && !pulledIds.has(m.id)
-              );
-              for (let i = 0; i < toDeactivate.length; i += CHUNK) {
-                const slice = toDeactivate.slice(i, i + CHUNK);
-                await Promise.all(
-                  slice.map((m) => saveMemberCloud(workspace.id, user.uid, { ...m, isActive: false }, false))
-                );
-              }
-              return { saved: pulledMembers.length, deactivated: toDeactivate.length, deleted: 0 };
+              return { saved: pulledMembers.length, deactivated: 0, deleted: 0 };
             }}
           />
         )}

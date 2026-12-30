@@ -213,13 +213,10 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     return 'Mới';
   };
 
-  const normalizeVnKey = (s: string) =>
-    s.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
-
   const handlePullMembersFromSheet = async (replaceMode = false) => {
     if (replaceMode) {
       const ok = window.confirm(
-        'Xóa sạch dữ liệu thành viên cũ/trùng không có Mã định danh trên App và thay thế hoàn toàn bằng danh sách từ tab TẠO MÃ ĐỊNH DANH trên Google Sheet?'
+        'Thay thế hoàn toàn danh sách trên App bằng dữ liệu từ tab TẠO MÃ ĐỊNH DANH trên Google Sheet (so khớp 100% theo Mã định danh, giữ nguyên mọi người trùng tên khác mã)?'
       );
       if (!ok) return;
     }
@@ -239,11 +236,8 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
 
       const pulled = snap.members ?? [];
 
-      // Build existing member lookup by maDinhDanh and unique NFC-normalized fullName
+      // Strictly match existing members ONLY by maDinhDanh (never match or merge by name!)
       const existingByCode = new Map<string, Member>();
-      const existingByUniqueName = new Map<string, Member>();
-      const dupExistingNames = new Set<string>();
-
       members.forEach((m) => {
         const metaCode = getDisplayMemberCode(m.id, da02State.memberMeta[m.id], m.note)
           .trim()
@@ -252,21 +246,11 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
         if (metaCode && !existingByCode.has(metaCode)) {
           existingByCode.set(metaCode, m);
         }
-        const n = normalizeVnKey(m.fullName);
-        if (n) {
-          if (existingByUniqueName.has(n) || dupExistingNames.has(n)) {
-            existingByUniqueName.delete(n);
-            dupExistingNames.add(n);
-          } else {
-            existingByUniqueName.set(n, m);
-          }
-        }
       });
 
-      const claimedExistingIds = new Set<string>();
       const seenPulledCodes = new Set<string>();
       const nextMembers: Member[] = [];
-      const nextMeta = replaceMode ? {} as typeof da02State.memberMeta : { ...da02State.memberMeta };
+      const nextMeta = replaceMode ? ({} as typeof da02State.memberMeta) : { ...da02State.memberMeta };
       let addedCount = 0;
       let updatedCount = 0;
       let officialCount = 0;
@@ -282,32 +266,17 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
         if (code) {
           if (seenPulledCodes.has(code)) {
             clientDupSkipped++;
-            continue; // Strict deduplication by maDinhDanh
+            continue; // Deduplicate strictly by identical maDinhDanh only, never by fullName
           }
           seenPulledCodes.add(code);
         }
 
-        const nameKey = normalizeVnKey(fullName);
-        let matched: Member | undefined;
-
-        if (!replaceMode) {
-          if (code && existingByCode.has(code)) {
-            matched = existingByCode.get(code);
-          } else if (nameKey && existingByUniqueName.has(nameKey)) {
-            const candidate = existingByUniqueName.get(nameKey);
-            if (candidate && !claimedExistingIds.has(candidate.id)) {
-              matched = candidate;
-            }
-          }
-        } else if (code && existingByCode.has(code)) {
-          // Even in Replace mode, preserve existing member doc ID if it already matched by exact maDinhDanh (keeps attendance history!)
-          matched = existingByCode.get(code);
-        }
+        // Strict ID-only match: people sharing the same name with different maDinhDanh are kept as distinct records!
+        const matched = code ? existingByCode.get(code) : undefined;
 
         const safeCodeSlug = code ? code.toLowerCase().replace(/[^a-z0-9]/g, '_') : `row_${item.sheetRow || item.row || i + 7}`;
         const memberId = matched ? matched.id : `sheet_${safeCodeSlug}`;
         if (matched) {
-          claimedExistingIds.add(matched.id);
           updatedCount++;
         } else {
           addedCount++;
