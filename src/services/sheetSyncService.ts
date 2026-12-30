@@ -39,15 +39,40 @@ export interface SheetWeekColumnInfo {
   colLetter: string;
 }
 
+export interface SheetPulledMember {
+  row: number;
+  sheetRow?: number;
+  maDinhDanh?: string;
+  memberCode: string;
+  hoTen?: string;
+  fullName: string;
+  toNho?: string;
+  smallGroupName: string;
+  smallGroupIndex: string | number;
+  familyCode: string;
+  homeCareStatus: string;
+  gender?: string;
+  birthYear?: string | number;
+  ageGroup?: string;
+  baptismYear?: string;
+  note?: string;
+  phone?: string;
+  address?: string;
+}
+
 export interface SheetDirectorySnapshot {
   ok: boolean;
+  action?: string;
   spreadsheetName?: string;
   mainIdColLetter?: string;
+  totalCount?: number;
   smallGroups?: Array<{ row: number; index: number; name: string; leader: string; fullName: string }>;
   idDirectory?: Array<{
     row: number;
+    sheetRow?: number;
     maDinhDanh?: string;
     memberCode: string;
+    hoTen?: string;
     fullName: string;
     gender: string;
     birthYear: string | number;
@@ -55,16 +80,7 @@ export interface SheetDirectorySnapshot {
     address: string;
     phone: string;
   }>;
-  members?: Array<{
-    row: number;
-    maDinhDanh?: string;
-    memberCode: string;
-    fullName: string;
-    familyCode: string;
-    smallGroupName: string;
-    homeCareStatus: string;
-    smallGroupIndex: string | number;
-  }>;
+  members?: SheetPulledMember[];
   weekColumns?: SheetWeekColumnInfo[];
   timestamp?: string;
   error?: string;
@@ -333,6 +349,24 @@ export async function fetchSheetDirectory(
 ): Promise<SheetDirectorySnapshot> {
   const res = await postToAppsScript<SheetDirectorySnapshot>(config.webAppUrl, {
     action: 'getData',
+    secret: config.secret.trim(),
+  });
+  if (res.ok) {
+    saveCachedSheetIndex(workspaceId, res);
+  }
+  return res;
+}
+
+/**
+ * Pulls 100% of members from `DANH SÁCH CHÍNH` (row 7..lastRow via `getDisplayValues()`)
+ * along with small group definitions from `ĐẶT TÊN TỔ NHỎ` via `action: "pullMembers"`.
+ */
+export async function pullMembersFromSheet(
+  config: SheetSyncConfig,
+  workspaceId: string
+): Promise<SheetDirectorySnapshot> {
+  const res = await postToAppsScript<SheetDirectorySnapshot>(config.webAppUrl, {
+    action: 'pullMembers',
     secret: config.secret.trim(),
   });
   if (res.ok) {

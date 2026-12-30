@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { getChurchReportMembers, TabId, WORKSPACE_LIST, WorkspaceId } from './types';
 import { BOOTSTRAP_ADMIN_EMAIL } from './services/firebase';
-import { deleteMembersCloud, fetchOtherWorkspaceMembers } from './services/dataService';
+import { deleteMembersCloud, fetchOtherWorkspaceMembers, saveMemberCloud } from './services/dataService';
 import type { DupSource } from './utils/duplicates';
 import { getTodayWeekKey, getWeekInfoFromKey } from './utils/dates';
 import { clampYear, readClampedUrlYear } from './utils/year';
@@ -1219,6 +1219,32 @@ function AppContent() {
                 }
                 showToast(`Đã đồng bộ ${imported.length} hồ sơ từ file DA02 2027`);
               })();
+            }}
+            onPullMembersFromSheet={async (pulledMembers) => {
+              if (!user || !workspace || !isAdmin || syncStatus.mode !== 'cloud') {
+                showToast('Chỉ Quản trị viên đã đăng nhập mới được kéo danh sách từ Sheet về App.', 'error');
+                return { saved: 0, deactivated: 0 };
+              }
+              const existingById = new Map(store.members.map((m) => [m.id, m]));
+              const pulledIds = new Set(pulledMembers.map((m) => m.id));
+              const CHUNK = 15;
+              for (let i = 0; i < pulledMembers.length; i += CHUNK) {
+                const slice = pulledMembers.slice(i, i + CHUNK);
+                await Promise.all(
+                  slice.map((m) => saveMemberCloud(workspace.id, user.uid, m, !existingById.has(m.id)))
+                );
+              }
+              // Deactivate official active members no longer present on Sheet (keeps attendance history intact)
+              const toDeactivate = store.members.filter(
+                (m) => m.isActive && m.memberKind !== 'secondary' && !m.isStarUnlisted && !pulledIds.has(m.id)
+              );
+              for (let i = 0; i < toDeactivate.length; i += CHUNK) {
+                const slice = toDeactivate.slice(i, i + CHUNK);
+                await Promise.all(
+                  slice.map((m) => saveMemberCloud(workspace.id, user.uid, { ...m, isActive: false }, false))
+                );
+              }
+              return { saved: pulledMembers.length, deactivated: toDeactivate.length };
             }}
           />
         )}

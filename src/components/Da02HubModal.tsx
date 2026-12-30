@@ -18,7 +18,7 @@ import {
   Link2,
   ShieldCheck,
 } from 'lucide-react';
-import { AttendanceWeekDoc, Member, getChurchReportMembers, getMemberKind, isAttending } from '../types';
+import { AttendanceWeekDoc, Member, MemberCategory, getChurchReportMembers, getMemberKind, isAttending } from '../types';
 import {
   DA02_MOVEMENT_LABELS,
   Da02EventPriority,
@@ -46,9 +46,9 @@ import {
   UNLOCKED_SHEET_MAP,
   buildAttendanceCellUpserts,
   enqueueSheetCellUpserts,
-  fetchSheetDirectory,
   loadSheetSyncConfig,
   pingSheetSync,
+  pullMembersFromSheet,
   resolveDa02WeekForKey,
   saveSheetSyncConfig,
   subscribeSheetQueueStatus,
@@ -71,6 +71,7 @@ interface Da02HubModalProps {
   currentWeekKey?: string;
   isAdmin: boolean;
   onImportMembers?: (members: Member[]) => void;
+  onPullMembersFromSheet?: (members: Member[]) => Promise<{ saved: number; deactivated: number }>;
 }
 
 const HUB_TABS: { id: Da02HubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -97,6 +98,7 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
   currentWeekKey,
   isAdmin,
   onImportMembers,
+  onPullMembersFromSheet,
 }) => {
   const [activeTab, setActiveTab] = useState<Da02HubTab>(initialTab);
   const [selectedMonth, setSelectedMonth] = useState<number>(1);
@@ -196,60 +198,171 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     }
   };
 
-  const handleLoadSheetDirectory = async () => {
+  const mapSheetAgeToCategory = (ageGroup?: string, note?: string): MemberCategory => {
+    const ag = (ageGroup || '').trim().toLowerCase();
+    const nt = (note || '').trim().toLowerCase();
+    if (ag.includes('sv') || nt.includes('sinh viên') || nt.includes('sinh vien')) return 'SV1';
+    if (ag.includes('th.niên') || ag.includes('thiếu niên') || ag.includes('thieu nien')) return 'Thiếu niên';
+    if (ag.includes('trung') || ag.includes('lão') || ag.includes('lao')) return 'Trung lão';
+    if (ag.includes('tráng') || ag.includes('trang')) return 'Gia đình trẻ';
+    if (ag.includes('thanh')) return 'TN đi làm';
+    return 'Mới';
+  };
+
+  const handlePullMembersFromSheet = async () => {
     setSyncBusy(true);
     try {
-      const snap = await fetchSheetDirectory(syncConfig, workspace.id);
+      const snap = await pullMembersFromSheet(syncConfig, workspace.id);
       const now = new Date().toISOString();
-      if (snap.ok) {
-        // Bind real maDinhDanh from Sheet into da02State.memberMeta for unique fullName matches
-        const codeByUniqueName = new Map<string, string>();
-        const dupNames = new Set<string>();
-        const register = (rawName: string, rawCode: string) => {
-          const n = rawName.trim().replace(/\s+/g, ' ').toLowerCase();
-          const c = rawCode.trim().replace(/\s+/g, '').toUpperCase();
-          if (!n || !c || dupNames.has(n)) return;
-          const prev = codeByUniqueName.get(n);
-          if (prev && prev !== c) {
-            codeByUniqueName.delete(n);
-            dupNames.add(n);
-            return;
-          }
-          codeByUniqueName.set(n, c);
-        };
-        (snap.members ?? []).forEach((m) => register(m.fullName, m.maDinhDanh || m.memberCode));
-        (snap.idDirectory ?? []).forEach((d) => register(d.fullName, d.maDinhDanh || d.memberCode));
-
-        let boundCount = 0;
-        const nextMeta = { ...da02State.memberMeta };
-        members.forEach((m) => {
-          const n = m.fullName.trim().replace(/\s+/g, ' ').toLowerCase();
-          const realCode = codeByUniqueName.get(n);
-          if (realCode && nextMeta[m.id]?.memberCode !== realCode) {
-            nextMeta[m.id] = { ...(nextMeta[m.id] ?? { memberCode: realCode }), memberCode: realCode };
-            boundCount++;
-          }
-        });
-        if (boundCount > 0) {
-          const saved = saveDa02State({ ...da02State, memberMeta: nextMeta });
-          onDa02StateChange(saved);
-        }
-
-        const msg = `Đã tải danh mục từ "${snap.spreadsheetName || 'Sheet'}" (cột mã ${snap.mainIdColLetter || 'M'}): ${snap.members?.length ?? 0} thành viên · ${snap.smallGroups?.length ?? 0} tổ nhỏ · ${snap.weekColumns?.length ?? 0} cột tuần${boundCount > 0 ? ` · Đã khớp ${boundCount} mã định danh` : ''}.`;
-        updateSyncConfig({
-          lastSyncAt: now,
-          lastSyncStatus: 'ok',
-          lastSyncMessage: msg,
-        });
-        showToast(msg);
-      } else {
+      if (!snap.ok) {
         updateSyncConfig({
           lastSyncAt: now,
           lastSyncStatus: 'error',
-          lastSyncMessage: snap.error || 'Không tải được danh mục Sheet',
+          lastSyncMessage: snap.error || 'Không kéo được danh sách từ Sheet',
         });
-        showToast(`Lỗi: ${snap.error || 'Không tải được danh mục Sheet'}`);
+        showToast(`Lỗi: ${snap.error || 'Không kéo được danh sách từ Sheet'}`);
+        return;
       }
+
+      const pulled = snap.members ?? [];
+      const totalCount = snap.totalCount ?? pulled.length;
+
+      // Build existing member lookup by maDinhDanh and unique normalized fullName
+      const existingByCode = new Map<string, Member>();
+      const existingByUniqueName = new Map<string, Member>();
+      const dupExistingNames = new Set<string>();
+
+      members.forEach((m) => {
+        const metaCode = (da02State.memberMeta[m.id]?.memberCode || '').trim().replace(/\s+/g, '').toUpperCase();
+        if (metaCode && !existingByCode.has(metaCode)) {
+          existingByCode.set(metaCode, m);
+        }
+        const n = m.fullName.trim().replace(/\s+/g, ' ').toLowerCase();
+        if (n) {
+          if (existingByUniqueName.has(n) || dupExistingNames.has(n)) {
+            existingByUniqueName.delete(n);
+            dupExistingNames.add(n);
+          } else {
+            existingByUniqueName.set(n, m);
+          }
+        }
+      });
+
+      const claimedExistingIds = new Set<string>();
+      const nextMembers: Member[] = [];
+      const nextMeta = { ...da02State.memberMeta };
+      let addedCount = 0;
+      let updatedCount = 0;
+
+      for (let i = 0; i < pulled.length; i++) {
+        const item = pulled[i];
+        const code = (item.maDinhDanh || item.memberCode || '').trim().replace(/\s+/g, '').toUpperCase();
+        const fullName = (item.hoTen || item.fullName || '').trim();
+        if (!code && !fullName) continue;
+
+        const nameKey = fullName.replace(/\s+/g, ' ').toLowerCase();
+        let matched: Member | undefined;
+
+        if (code && existingByCode.has(code)) {
+          matched = existingByCode.get(code);
+        } else if (nameKey && existingByUniqueName.has(nameKey)) {
+          const candidate = existingByUniqueName.get(nameKey);
+          if (candidate && !claimedExistingIds.has(candidate.id)) {
+            matched = candidate;
+          }
+        }
+
+        const safeCodeSlug = code ? code.toLowerCase().replace(/[^a-z0-9]/g, '_') : `row_${item.sheetRow || item.row || i + 7}`;
+        const memberId = matched ? matched.id : `sheet_${safeCodeSlug}`;
+        if (matched) {
+          claimedExistingIds.add(matched.id);
+          updatedCount++;
+        } else {
+          addedCount++;
+        }
+
+        const groupLabel = (item.toNho || item.smallGroupName || '').trim() || matched?.group || 'Chưa phân tổ';
+        const baptismYear = (item.baptismYear || '').trim();
+        const baptismDate =
+          matched?.baptismDate ||
+          (/^\d{4}$/.test(baptismYear) ? `${baptismYear}-01-01` : '');
+        const birthYearNum = item.birthYear ? Number(String(item.birthYear).trim()) : undefined;
+        const genderNorm =
+          item.gender?.trim() === 'Nam'
+            ? 'Nam'
+            : item.gender?.trim() === 'Nữ'
+            ? 'Nữ'
+            : nextMeta[memberId]?.gender;
+
+        const memberObj: Member = {
+          ...(matched ?? {}),
+          id: memberId,
+          fullName: fullName || matched?.fullName || code,
+          group: groupLabel,
+          category: matched?.category || mapSheetAgeToCategory(item.ageGroup, item.note),
+          baptismDate,
+          phone: (item.phone || '').trim() || matched?.phone || '',
+          note: (item.note || '').trim() || matched?.note || '',
+          isActive: true,
+          memberKind: 'official',
+          isStarUnlisted: false,
+          excludeFromChurchReport: false,
+        };
+        nextMembers.push(memberObj);
+
+        if (code) {
+          nextMeta[memberId] = {
+            ...(nextMeta[memberId] ?? { memberCode: code }),
+            memberCode: code,
+            gender: genderNorm,
+            birthYear: birthYearNum && !Number.isNaN(birthYearNum) ? birthYearNum : nextMeta[memberId]?.birthYear,
+            address: (item.address || '').trim() || nextMeta[memberId]?.address,
+            smallGroupName: groupLabel,
+            familyCode: (item.familyCode || '').trim() || nextMeta[memberId]?.familyCode,
+            homeCareStatus: (item.homeCareStatus || '').trim() || nextMeta[memberId]?.homeCareStatus,
+            status: 'Đang ở DS chính',
+          };
+        }
+      }
+
+      // Sync smallGroups from ĐẶT TÊN TỔ NHỎ if present
+      const nextSmallGroups =
+        snap.smallGroups && snap.smallGroups.length > 0
+          ? snap.smallGroups.map((g) => ({
+              index: g.index,
+              name: g.name,
+              leader: g.leader,
+            }))
+          : da02State.smallGroups;
+
+      const savedDa02 = saveDa02State({
+        ...da02State,
+        smallGroups: nextSmallGroups,
+        memberMeta: nextMeta,
+      });
+      onDa02StateChange(savedDa02);
+
+      let deactivatedCount = 0;
+      if (onPullMembersFromSheet && nextMembers.length > 0) {
+        const res = await onPullMembersFromSheet(nextMembers);
+        deactivatedCount = res.deactivated;
+      }
+
+      const msg = `Đã kéo về ${totalCount} thành viên từ Sheet "${snap.spreadsheetName || 'Bản sao'}" (cột mã ${snap.mainIdColLetter || 'M'} · thêm mới ${addedCount}, cập nhật ${updatedCount}${deactivatedCount > 0 ? `, tạm ẩn ${deactivatedCount} người không còn trên Sheet` : ''}).`;
+      updateSyncConfig({
+        lastSyncAt: now,
+        lastSyncStatus: 'ok',
+        lastSyncMessage: msg,
+      });
+      showToast(`Đã kéo về ${totalCount} thành viên từ Sheet`);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Lỗi khi kéo danh sách từ Sheet';
+      updateSyncConfig({
+        lastSyncAt: new Date().toISOString(),
+        lastSyncStatus: 'error',
+        lastSyncMessage: errMsg,
+      });
+      showToast(`Lỗi: ${errMsg}`);
     } finally {
       setSyncBusy(false);
     }
@@ -1244,12 +1357,12 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => void handleLoadSheetDirectory()}
-                    disabled={syncBusy || !syncConfig.webAppUrl}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/60 disabled:opacity-50"
+                    onClick={() => void handlePullMembersFromSheet()}
+                    disabled={syncBusy || !syncConfig.webAppUrl || !isAdmin}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 shadow-xs"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Tải danh mục Sheet
+                    {syncBusy ? 'Đang kéo danh sách...' : 'Tải / Đồng bộ danh sách từ Sheet về App'}
                   </button>
 
                   <button

@@ -677,55 +677,67 @@ function buildLightweightSnapshot_(ss) {
     timestamp: new Date().toISOString(),
   };
 
-  // 1. ĐẶT TÊN TỔ NHỎ (A2:D{lastRow}, max row 21)
+  // 1. ĐẶT TÊN TỔ NHỎ (A2:D{lastRow}, max row 21) via getDisplayValues()
+  var groupNameByIndex = {};
   var grpSheet = ss.getSheetByName('ĐẶT TÊN TỔ NHỎ');
   if (grpSheet) {
     var grpLast = Math.min(21, grpSheet.getLastRow());
     if (grpLast >= 2) {
-      var grpVals = grpSheet.getRange(2, 1, grpLast - 1, 4).getValues();
+      var grpVals = grpSheet.getRange(2, 1, grpLast - 1, 4).getDisplayValues();
       for (var g = 0; g < grpVals.length; g++) {
         var rowNumG = 2 + g;
+        var gIdx = Number(grpVals[g][0]) || (g + 1);
         var gName = String(grpVals[g][1] || '').trim();
         var gLeader = String(grpVals[g][2] || '').trim();
+        var gFull = String(grpVals[g][3] || '').trim();
         if (!gName && !gLeader) continue;
         result.smallGroups.push({
           row: rowNumG,
-          index: Number(grpVals[g][0]) || (g + 1),
+          index: gIdx,
           name: gName,
           leader: gLeader,
-          fullName: String(grpVals[g][3] || '').trim(),
+          fullName: gFull || (gIdx + '. ' + gName),
         });
+        groupNameByIndex[String(gIdx)] = gFull || gName;
       }
     }
   }
 
-  // 2. TẠO MÃ ĐỊNH DANH (A7:I{lastRow}, max row 520)
+  // 2. TẠO MÃ ĐỊNH DANH (A7:I{lastRow}, max row 520) via getDisplayValues()
+  var idInfoByCode = {};
   var idSheet = ss.getSheetByName('TẠO MÃ ĐỊNH DANH');
   if (idSheet) {
     var idLast = Math.min(520, idSheet.getLastRow());
     if (idLast >= 7) {
-      var idVals = idSheet.getRange(7, 1, idLast - 6, 9).getValues();
+      var idVals = idSheet.getRange(7, 1, idLast - 6, 9).getDisplayValues();
       for (var i = 0; i < idVals.length; i++) {
         var rowNumId = 7 + i; // Exact row on sheet (blank rows not removed before index)
         var code = String(idVals[i][0] || '').trim();
         var name = String(idVals[i][1] || '').trim();
         if (!code && !name) continue;
-        result.idDirectory.push({
+        if (!name) continue; // Skip pre-allocated empty template rows
+        var idRec = {
           row: rowNumId,
+          sheetRow: rowNumId,
           maDinhDanh: code,
           memberCode: code,
+          hoTen: name,
           fullName: name,
           gender: String(idVals[i][2] || '').trim(),
-          birthYear: idVals[i][3] || '',
+          birthYear: String(idVals[i][3] || '').trim(),
           status: String(idVals[i][6] || '').trim(),
           address: String(idVals[i][7] || '').trim(),
           phone: String(idVals[i][8] || '').trim(),
-        });
+        };
+        result.idDirectory.push(idRec);
+        if (code) {
+          idInfoByCode[normalizeCode_(code)] = idRec;
+        }
       }
     }
   }
 
-  // 3. DANH SÁCH CHÍNH (A7:M{lastRow}, max row 500) + Row 2 week map
+  // 3. DANH SÁCH CHÍNH (A7:M{lastRow}, max row 500) via getDisplayValues() + Row 2 week map
   var mainSheet = ss.getSheetByName('DANH SÁCH CHÍNH');
   if (mainSheet) {
     var idCol = detectMainIdColumn_(mainSheet);
@@ -733,27 +745,54 @@ function buildLightweightSnapshot_(ss) {
     var mainLast = Math.min(500, mainSheet.getLastRow());
     if (mainLast >= 7) {
       var width = Math.max(13, idCol);
-      var mainVals = mainSheet.getRange(7, 1, mainLast - 6, width).getValues();
+      var mainVals = mainSheet.getRange(7, 1, mainLast - 6, width).getDisplayValues();
       for (var m = 0; m < mainVals.length; m++) {
         var rowNumM = 7 + m; // Exact row on sheet (starts strictly at row 7)
         var mCode = String(mainVals[m][idCol - 1] || '').trim();
         var mName = String(mainVals[m][4] || '').trim(); // Col E = Họ & Tên (đầy đủ)
         if (!mCode && !mName) continue;
+        if (!mName) continue; // Skip pre-allocated blank-name template rows (e.g. PNP-0113..PNP-0500)
+
+        var rawGroupColB = String(mainVals[m][1] || '').trim();
+        var rawGroupIdxColD = String(mainVals[m][3] || '').trim();
+        var mappedGroup = rawGroupColB;
+        if (!mappedGroup && rawGroupIdxColD && groupNameByIndex[rawGroupIdxColD]) {
+          mappedGroup = groupNameByIndex[rawGroupIdxColD];
+        } else if (!mappedGroup && /^\d+$/.test(rawGroupIdxColD)) {
+          mappedGroup = 'Tổ ' + rawGroupIdxColD;
+        }
+        if (!mappedGroup || mappedGroup.toLowerCase() === 'chưa') {
+          mappedGroup = 'Chưa phân tổ';
+        }
+
+        var extra = mCode ? idInfoByCode[normalizeCode_(mCode)] : null;
+
         result.members.push({
           row: rowNumM,
+          sheetRow: rowNumM,
           maDinhDanh: mCode,
           memberCode: mCode,
+          hoTen: mName,
           fullName: mName,
+          toNho: mappedGroup,
+          smallGroupName: mappedGroup,
+          smallGroupIndex: rawGroupIdxColD,
           familyCode: String(mainVals[m][0] || '').trim(),
-          smallGroupName: String(mainVals[m][1] || '').trim(),
           homeCareStatus: String(mainVals[m][2] || '').trim(),
-          smallGroupIndex: mainVals[m][3] === '' ? '' : mainVals[m][3],
+          gender: String(mainVals[m][6] || (extra ? extra.gender : '') || '').trim(),
+          birthYear: String(mainVals[m][7] || (extra ? extra.birthYear : '') || '').trim(),
+          ageGroup: String(mainVals[m][9] || '').trim(),
+          baptismYear: String(mainVals[m][10] || '').trim(),
+          note: String(mainVals[m][11] || '').trim(),
+          phone: extra ? extra.phone : '',
+          address: extra ? extra.address : '',
         });
       }
     }
     result.weekColumns = readWeekColumnMap_(mainSheet);
   }
 
+  result.totalCount = result.members.length;
   return result;
 }
 
@@ -764,7 +803,11 @@ function doGet(e) {
       return jsonResponse_({ ok: false, error: 'Sai mã SYNC_SECRET.' });
     }
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    return jsonResponse_(buildLightweightSnapshot_(ss));
+    var snap = buildLightweightSnapshot_(ss);
+    if (params.action === 'pullMembers') {
+      snap.action = 'pullMembers';
+    }
+    return jsonResponse_(snap);
   } catch (err) {
     return jsonResponse_({
       ok: false,
@@ -807,8 +850,10 @@ function doPost(e) {
       });
     }
 
-    if (action === 'getData') {
-      return jsonResponse_(buildLightweightSnapshot_(ss));
+    if (action === 'getData' || action === 'pullMembers') {
+      var snap = buildLightweightSnapshot_(ss);
+      snap.action = action;
+      return jsonResponse_(snap);
     }
 
     if (action === 'upsertCells') {
