@@ -28,6 +28,7 @@ import {
   MEMBER_CATEGORIES,
   MembershipStatus,
 } from '../types';
+import type { Da02MemberMeta } from '../types/da02';
 import { clampYear, MIN_YEAR } from '../utils/year';
 import { BaptismHistoryModal } from './BaptismHistoryModal';
 import { ConfirmModal } from './ConfirmModal';
@@ -152,6 +153,7 @@ interface MembersTabProps {
   members: Member[];
   groups: string[];
   attendance?: Record<string, AttendanceWeekDoc>;
+  memberMeta?: Record<string, Da02MemberMeta>;
   onSaveMember: (member: Member, isNew: boolean) => Promise<void>;
   onDeleteMembers: (ids: string[]) => Promise<void>;
   /** Only Super Admin may delete members. */
@@ -205,6 +207,7 @@ export const MembersTab: React.FC<MembersTabProps> = ({
   members,
   groups,
   attendance = {},
+  memberMeta = {},
   onSaveMember,
   onDeleteMembers,
   canDelete = false,
@@ -1098,9 +1101,10 @@ export const MembersTab: React.FC<MembersTabProps> = ({
       inStudentDorm: isInStudentDorm(m),
       isStarUnlisted: isStarAuxiliaryMember(m),
     });
+    const meta = memberMeta[m.id];
     setBaptismInput(formatBaptismMonthYear(m.baptismDate || ''));
-    setBirthYear(yearMatch ? yearMatch[1] : '');
-    setGender(parsedGender);
+    setBirthYear(yearMatch ? yearMatch[1] : meta?.birthYear ? String(meta.birthYear) : '');
+    setGender(parsedGender || meta?.gender || '');
     setCustomGroup('');
     setFormError('');
     setDupAckKey('');
@@ -1621,6 +1625,7 @@ export const MembersTab: React.FC<MembersTabProps> = ({
                   baptismBadge={bInfo?.badge ?? null}
                   matchedBaptismSheet={bInfo?.matchedPreview?.sheet}
                   showMonthBaptismLabel={baptismFilter !== 'ALL'}
+                  meta={memberMeta[m.id]}
                   onPointerDown={handleCardPointerDown}
                   onPointerMove={handleCardPointerMove}
                   onCancelLongPress={cancelLongPress}
@@ -2954,7 +2959,7 @@ export const MembersTab: React.FC<MembersTabProps> = ({
         query={searchQuery}
         onChangeQuery={setSearchQuery}
         matchCount={filteredMembers.length}
-        placeholder="Tìm tên, SĐT, ghi chú..."
+        placeholder="Tìm tên, mã định danh, SĐT, ghi chú..."
         secondaryAction={
           canEdit
             ? {

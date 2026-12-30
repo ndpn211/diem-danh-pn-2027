@@ -1,5 +1,6 @@
 import React from 'react';
 import { isStarAuxiliaryMember, Member } from '../types';
+import type { Da02MemberMeta } from '../types/da02';
 import { NsvBadge } from './NsvBadge';
 import { describeDuplicate, type DuplicateInfo } from '../utils/duplicates';
 
@@ -16,6 +17,7 @@ export interface MemberCardProps {
   baptismBadge: { label: string; monthLabel?: string; title: string } | null;
   matchedBaptismSheet?: string;
   showMonthBaptismLabel: boolean;
+  meta?: Da02MemberMeta;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>, id: string) => void;
   onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => void;
   onCancelLongPress: () => void;
@@ -37,23 +39,56 @@ export const MemberCard = React.memo<MemberCardProps>(
     baptismBadge,
     matchedBaptismSheet,
     showMonthBaptismLabel,
+    meta,
     onPointerDown,
     onPointerMove,
     onCancelLongPress,
     onClick,
     onToggleSelect,
   }) => {
+    const isSecondary = isStarAuxiliaryMember(m) || meta?.status === 'Đang ở DS phụ';
+    const sheetStatus = meta?.status;
     const statusLabel =
-      status === 'new_transfer'
+      sheetStatus ||
+      (status === 'new_transfer'
         ? 'Mới chuyển vào'
         : status === 'left'
         ? 'Rời đi'
-        : 'Đang sinh hoạt';
+        : 'Đang sinh hoạt');
     const statusFrameClass =
       status === 'new_transfer'
         ? 'ring-1 ring-m3-primary/45 hover:ring-m3-primary'
         : 'ring-1 ring-m3-outline-variant/50 hover:ring-m3-primary/50';
-    const hasMeta = Boolean(baptismBadge || m.phone || m.note);
+
+    const noteLower = (m.note || '').toLowerCase();
+    const birthGenderParts: string[] = [];
+    if (meta?.birthYear && !noteLower.includes(String(meta.birthYear))) {
+      birthGenderParts.push(String(meta.birthYear));
+    }
+    if (meta?.gender && !noteLower.includes(meta.gender.toLowerCase())) {
+      birthGenderParts.push(meta.gender);
+    }
+    const extraBirthGender = birthGenderParts.join(' · ');
+
+    const isInactiveSheetStatus =
+      sheetStatus === 'Chuyển đi' ||
+      sheetStatus === 'Ngưng sinh hoạt' ||
+      sheetStatus === 'Qua đời';
+
+    const memberCode = meta?.memberCode?.trim();
+    const familyCode = meta?.familyCode?.trim();
+    const homeCare = meta?.homeCareStatus?.trim();
+    const address = meta?.address?.trim();
+
+    const hasMeta = Boolean(
+      baptismBadge ||
+        extraBirthGender ||
+        m.phone ||
+        m.note ||
+        familyCode ||
+        homeCare ||
+        address
+    );
 
     return (
       <div
@@ -90,22 +125,55 @@ export const MemberCard = React.memo<MemberCardProps>(
                 />
               </button>
             )}
-            <div
-              className={`text-[0.8125rem] sm:text-[0.9375rem] font-bold leading-tight line-clamp-2 break-words min-w-0 m3-transition ${
-                status === 'left'
-                  ? 'text-m3-error group-hover:opacity-85'
-                  : 'text-m3-on-surface group-hover:text-m3-primary'
-              }`}
-              title={status === 'left' ? `${m.fullName} (Rời đi)` : m.fullName}
-            >
-              <span
-                className={`text-[0.6875rem] sm:text-xs font-medium mr-1 tabular-nums ${
-                  status === 'left' ? 'text-m3-error/75' : 'text-m3-on-variant/75'
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div
+                className={`text-[0.8125rem] sm:text-[0.9375rem] font-bold leading-tight line-clamp-2 break-words min-w-0 m3-transition ${
+                  status === 'left' || isInactiveSheetStatus
+                    ? 'text-m3-error group-hover:opacity-85'
+                    : 'text-m3-on-surface group-hover:text-m3-primary'
                 }`}
+                title={status === 'left' ? `${m.fullName} (Rời đi)` : m.fullName}
               >
-                {idx + 1}.
-              </span>
-              {m.fullName}
+                <span
+                  className={`text-[0.6875rem] sm:text-xs font-medium mr-1 tabular-nums ${
+                    status === 'left' || isInactiveSheetStatus
+                      ? 'text-m3-error/75'
+                      : 'text-m3-on-variant/75'
+                  }`}
+                >
+                  {idx + 1}.
+                </span>
+                {m.fullName}
+              </div>
+
+              {(memberCode || isSecondary || isInactiveSheetStatus || (sheetStatus === 'Đang ở DS chính' && listScope === 'all')) && (
+                <div className="flex items-center gap-1 flex-wrap min-w-0">
+                  {memberCode && (
+                    <span
+                      title={`Mã định danh: ${memberCode}`}
+                      className="inline-flex items-center rounded bg-m3-surface-high text-m3-on-variant border border-m3-outline-variant/60 px-1.5 py-[1px] font-mono text-[10px] font-semibold leading-none tracking-tight whitespace-nowrap shrink-0 tabular-nums"
+                    >
+                      {memberCode}
+                    </span>
+                  )}
+                  {isInactiveSheetStatus ? (
+                    <span className="inline-flex items-center rounded-full bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70 px-1.5 py-[1px] text-[10px] font-semibold leading-none whitespace-nowrap shrink-0">
+                      {sheetStatus}
+                    </span>
+                  ) : isSecondary ? (
+                    <span
+                      title="Danh sách phụ — không tính vào mẫu số điểm danh chính thức"
+                      className="inline-flex items-center rounded-full bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70 px-1.5 py-[1px] text-[10px] font-semibold leading-none whitespace-nowrap shrink-0"
+                    >
+                      DS phụ
+                    </span>
+                  ) : sheetStatus === 'Đang ở DS chính' && listScope === 'all' ? (
+                    <span className="inline-flex items-center rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70 px-1.5 py-[1px] text-[10px] font-semibold leading-none whitespace-nowrap shrink-0">
+                      DS chính
+                    </span>
+                  ) : null}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -121,10 +189,10 @@ export const MemberCard = React.memo<MemberCardProps>(
             {inDorm && <NsvBadge />}
             {(listScope === 'all' || listScope === 'star') && isStarAuxiliaryMember(m) && (
               <span
-                title="Trẻ em — không tính vào mẫu số điểm danh chính thức"
+                title="Trẻ em / DS phụ — không tính vào mẫu số điểm danh chính thức"
                 className="inline-flex items-center align-middle rounded-full bg-m3-surface-high text-m3-on-variant border border-m3-outline-variant/60 px-1.5 py-[1px] text-[10px] font-semibold leading-none tracking-tight whitespace-nowrap shrink-0"
               >
-                Trẻ em
+                Phụ
               </span>
             )}
           </div>
@@ -156,9 +224,32 @@ export const MemberCard = React.memo<MemberCardProps>(
                     : baptismBadge.label}
                 </span>
               )}
+              {extraBirthGender && (
+                <span className="truncate max-w-full" title={extraBirthGender}>
+                  {extraBirthGender}
+                </span>
+              )}
               {m.phone && (
                 <span className="truncate max-w-full" title={m.phone}>
                   {m.phone}
+                </span>
+              )}
+              {homeCare && (
+                <span
+                  className="inline-flex items-center rounded bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/60 px-1.5 py-[1px] text-[10px] font-medium leading-none whitespace-nowrap max-w-full truncate"
+                  title={`Tư gia: ${homeCare}`}
+                >
+                  TG: {homeCare}
+                </span>
+              )}
+              {familyCode && (
+                <span className="text-[10px] text-m3-on-variant font-mono truncate max-w-full" title={`Mã gia đình: ${familyCode}`}>
+                  GĐ: {familyCode}
+                </span>
+              )}
+              {address && (
+                <span className="text-[10.5px] text-m3-on-variant truncate min-w-0 max-w-full" title={`Địa chỉ: ${address}`}>
+                  {address}
                 </span>
               )}
               {m.note && (

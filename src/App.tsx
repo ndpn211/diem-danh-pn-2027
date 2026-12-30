@@ -912,6 +912,7 @@ function AppContent() {
                     members={store.members}
                     groups={allGroups}
                     attendance={store.attendance}
+                    memberMeta={da02State.memberMeta}
                     onSaveMember={saveMember}
                     onDeleteMembers={deleteMembers}
                     canDelete={isSuperAdmin}
