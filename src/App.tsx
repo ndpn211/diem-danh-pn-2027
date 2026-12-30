@@ -1234,9 +1234,9 @@ function AppContent() {
                   slice.map((m) => saveMemberCloud(workspace.id, user.uid, m, !existingById.has(m.id)))
                 );
               }
-              // Deactivate official active members no longer present on Sheet (keeps attendance history intact)
+              // Deactivate any active member not present in the deduplicated TẠO MÃ ĐỊNH DANH pull (keeps attendance history intact)
               const toDeactivate = store.members.filter(
-                (m) => m.isActive && m.memberKind !== 'secondary' && !m.isStarUnlisted && !pulledIds.has(m.id)
+                (m) => m.isActive && !pulledIds.has(m.id)
               );
               for (let i = 0; i < toDeactivate.length; i += CHUNK) {
                 const slice = toDeactivate.slice(i, i + CHUNK);

@@ -42,6 +42,7 @@ export interface SheetWeekColumnInfo {
 export interface SheetPulledMember {
   row: number;
   sheetRow?: number;
+  idSheetRow?: number;
   maDinhDanh?: string;
   memberCode: string;
   hoTen?: string;
@@ -53,6 +54,8 @@ export interface SheetPulledMember {
   homeCareStatus: string;
   gender?: string;
   birthYear?: string | number;
+  status?: string;
+  isStudent?: boolean;
   ageGroup?: string;
   baptismYear?: string;
   note?: string;
@@ -63,6 +66,8 @@ export interface SheetPulledMember {
 export interface SheetDirectorySnapshot {
   ok: boolean;
   action?: string;
+  sourceTab?: string;
+  duplicatesSkipped?: number;
   spreadsheetName?: string;
   mainIdColLetter?: string;
   totalCount?: number;

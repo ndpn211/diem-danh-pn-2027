@@ -703,41 +703,8 @@ function buildLightweightSnapshot_(ss) {
     }
   }
 
-  // 2. TẠO MÃ ĐỊNH DANH (A7:I{lastRow}, max row 520) via getDisplayValues()
-  var idInfoByCode = {};
-  var idSheet = ss.getSheetByName('TẠO MÃ ĐỊNH DANH');
-  if (idSheet) {
-    var idLast = Math.min(520, idSheet.getLastRow());
-    if (idLast >= 7) {
-      var idVals = idSheet.getRange(7, 1, idLast - 6, 9).getDisplayValues();
-      for (var i = 0; i < idVals.length; i++) {
-        var rowNumId = 7 + i; // Exact row on sheet (blank rows not removed before index)
-        var code = String(idVals[i][0] || '').trim();
-        var name = String(idVals[i][1] || '').trim();
-        if (!code && !name) continue;
-        if (!name) continue; // Skip pre-allocated empty template rows
-        var idRec = {
-          row: rowNumId,
-          sheetRow: rowNumId,
-          maDinhDanh: code,
-          memberCode: code,
-          hoTen: name,
-          fullName: name,
-          gender: String(idVals[i][2] || '').trim(),
-          birthYear: String(idVals[i][3] || '').trim(),
-          status: String(idVals[i][6] || '').trim(),
-          address: String(idVals[i][7] || '').trim(),
-          phone: String(idVals[i][8] || '').trim(),
-        };
-        result.idDirectory.push(idRec);
-        if (code) {
-          idInfoByCode[normalizeCode_(code)] = idRec;
-        }
-      }
-    }
-  }
-
-  // 3. DANH SÁCH CHÍNH (A7:M{lastRow}, max row 500) via getDisplayValues() + Row 2 week map
+  // 2. Read DANH SÁCH CHÍNH (A7:M{lastRow}, max row 500) via getDisplayValues() for main-sheet enrichment + Row 2 week map
+  var mainByCode = {};
   var mainSheet = ss.getSheetByName('DANH SÁCH CHÍNH');
   if (mainSheet) {
     var idCol = detectMainIdColumn_(mainSheet);
@@ -751,47 +718,105 @@ function buildLightweightSnapshot_(ss) {
         var mCode = String(mainVals[m][idCol - 1] || '').trim();
         var mName = String(mainVals[m][4] || '').trim(); // Col E = Họ & Tên (đầy đủ)
         if (!mCode && !mName) continue;
-        if (!mName) continue; // Skip pre-allocated blank-name template rows (e.g. PNP-0113..PNP-0500)
+        if (!mName) continue; // Skip pre-allocated blank-name template rows
 
         var rawGroupColB = String(mainVals[m][1] || '').trim();
         var rawGroupIdxColD = String(mainVals[m][3] || '').trim();
-        var mappedGroup = rawGroupColB;
-        if (!mappedGroup && rawGroupIdxColD && groupNameByIndex[rawGroupIdxColD]) {
-          mappedGroup = groupNameByIndex[rawGroupIdxColD];
-        } else if (!mappedGroup && /^\d+$/.test(rawGroupIdxColD)) {
-          mappedGroup = 'Tổ ' + rawGroupIdxColD;
+        var mappedGroupMain = rawGroupColB;
+        if (!mappedGroupMain && rawGroupIdxColD && groupNameByIndex[rawGroupIdxColD]) {
+          mappedGroupMain = groupNameByIndex[rawGroupIdxColD];
+        } else if (!mappedGroupMain && /^\d+$/.test(rawGroupIdxColD)) {
+          mappedGroupMain = 'Tổ ' + rawGroupIdxColD;
         }
-        if (!mappedGroup || mappedGroup.toLowerCase() === 'chưa') {
-          mappedGroup = 'Chưa phân tổ';
+        if (mappedGroupMain.toLowerCase() === 'chưa') {
+          mappedGroupMain = '';
         }
 
-        var extra = mCode ? idInfoByCode[normalizeCode_(mCode)] : null;
-
-        result.members.push({
-          row: rowNumM,
-          sheetRow: rowNumM,
-          maDinhDanh: mCode,
-          memberCode: mCode,
-          hoTen: mName,
-          fullName: mName,
-          toNho: mappedGroup,
-          smallGroupName: mappedGroup,
-          smallGroupIndex: rawGroupIdxColD,
-          familyCode: String(mainVals[m][0] || '').trim(),
-          homeCareStatus: String(mainVals[m][2] || '').trim(),
-          gender: String(mainVals[m][6] || (extra ? extra.gender : '') || '').trim(),
-          birthYear: String(mainVals[m][7] || (extra ? extra.birthYear : '') || '').trim(),
-          ageGroup: String(mainVals[m][9] || '').trim(),
-          baptismYear: String(mainVals[m][10] || '').trim(),
-          note: String(mainVals[m][11] || '').trim(),
-          phone: extra ? extra.phone : '',
-          address: extra ? extra.address : '',
-        });
+        if (mCode) {
+          mainByCode[normalizeCode_(mCode)] = {
+            mainSheetRow: rowNumM,
+            familyCode: String(mainVals[m][0] || '').trim(),
+            smallGroupName: mappedGroupMain,
+            homeCareStatus: String(mainVals[m][2] || '').trim(),
+            smallGroupIndex: rawGroupIdxColD,
+            ageGroup: String(mainVals[m][9] || '').trim(),
+            baptismYear: String(mainVals[m][10] || '').trim(),
+            note: String(mainVals[m][11] || '').trim(),
+          };
+        }
       }
     }
     result.weekColumns = readWeekColumnMap_(mainSheet);
   }
 
+  // 3. Master source: TẠO MÃ ĐỊNH DANH (A7:P{lastRow}, max row 520) via getDisplayValues(), deduplicated by maDinhDanh
+  var seenCodes = {};
+  var duplicatesSkipped = 0;
+  var idSheet = ss.getSheetByName('TẠO MÃ ĐỊNH DANH');
+  if (idSheet) {
+    var idLast = Math.min(520, idSheet.getLastRow());
+    if (idLast >= 7) {
+      var idWidth = Math.min(16, Math.max(9, idSheet.getLastColumn()));
+      var idVals = idSheet.getRange(7, 1, idLast - 6, idWidth).getDisplayValues();
+      for (var i = 0; i < idVals.length; i++) {
+        var rowNumId = 7 + i; // Exact row on sheet (blank rows not removed before index)
+        var code = String(idVals[i][0] || '').trim();
+        var name = String(idVals[i][1] || '').trim();
+        if (!code && !name) continue;
+        if (!name) continue; // Skip pre-allocated empty template rows
+
+        var normCode = normalizeCode_(code);
+        if (normCode) {
+          if (seenCodes[normCode]) {
+            duplicatesSkipped++;
+            continue; // Strict deduplication by maDinhDanh
+          }
+          seenCodes[normCode] = true;
+        }
+
+        var mainInfo = normCode ? mainByCode[normCode] : null;
+        var colNGroup = idWidth >= 14 ? String(idVals[i][13] || '').trim() : '';
+        var resolvedGroup = colNGroup || (mainInfo && mainInfo.smallGroupName) || 'Chưa phân tổ';
+        if (resolvedGroup.toLowerCase() === 'chưa') resolvedGroup = 'Chưa phân tổ';
+
+        var rawStudent = idWidth >= 12 ? String(idVals[i][11] || '').trim().toUpperCase() : '';
+        var isStudent = rawStudent === 'TRUE' || rawStudent === '1' || rawStudent === 'X' || rawStudent === 'CÓ';
+        var colMBaptism = idWidth >= 13 ? String(idVals[i][12] || '').trim() : '';
+        var colOFamily = idWidth >= 15 ? String(idVals[i][14] || '').trim() : '';
+        var statusStr = String(idVals[i][6] || '').trim() || (mainInfo ? 'Đang ở DS chính' : 'Đang ở DS chính');
+
+        var rec = {
+          row: mainInfo ? mainInfo.mainSheetRow : rowNumId,
+          sheetRow: mainInfo ? mainInfo.mainSheetRow : rowNumId,
+          idSheetRow: rowNumId,
+          maDinhDanh: code,
+          memberCode: code,
+          hoTen: name,
+          fullName: name,
+          toNho: resolvedGroup,
+          smallGroupName: resolvedGroup,
+          smallGroupIndex: mainInfo ? mainInfo.smallGroupIndex : '',
+          familyCode: colOFamily || (mainInfo ? mainInfo.familyCode : ''),
+          homeCareStatus: mainInfo ? mainInfo.homeCareStatus : '',
+          gender: String(idVals[i][2] || '').trim(),
+          birthYear: String(idVals[i][3] || '').trim(),
+          status: statusStr,
+          address: String(idVals[i][7] || '').trim(),
+          phone: String(idVals[i][8] || '').trim(),
+          note: String(idVals[i][9] || (mainInfo ? mainInfo.note : '') || '').trim(),
+          isStudent: isStudent,
+          baptismYear: colMBaptism || (mainInfo ? mainInfo.baptismYear : ''),
+          ageGroup: mainInfo ? mainInfo.ageGroup : '',
+        };
+
+        result.idDirectory.push(rec);
+        result.members.push(rec);
+      }
+    }
+  }
+
+  result.sourceTab = 'TẠO MÃ ĐỊNH DANH';
+  result.duplicatesSkipped = duplicatesSkipped;
   result.totalCount = result.members.length;
   return result;
 }
