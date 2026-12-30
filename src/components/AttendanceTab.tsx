@@ -25,7 +25,7 @@ import {
   TargetYearDoc,
   WorkspaceId,
 } from '../types';
-import type { Da02MemberMeta } from '../types/da02';
+import { getDisplayMemberCode, type Da02MemberMeta } from '../types/da02';
 import { SelfCheckinReviewBar } from './SelfCheckinReviewBar';
 import {
   formatDateVN,
@@ -265,9 +265,13 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
 
   const activeMonthMembers = useMemo(() => {
     return members
-      .filter((m) => getMemberStatusForMonth(m, activeMonthKey) !== 'left')
+      .filter((m) => {
+        if (getMemberStatusForMonth(m, activeMonthKey) === 'left' || m.isActive === false) return false;
+        const st = memberMeta[m.id]?.status;
+        return st !== 'Không sử dụng' && st !== 'Chuyển đi' && st !== 'Ngưng sinh hoạt' && st !== 'Qua đời';
+      })
       .sort(compareMembersByGroupThenNameAZ);
-  }, [members, activeMonthKey]);
+  }, [members, activeMonthKey, memberMeta]);
 
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

@@ -1,6 +1,7 @@
 import React from 'react';
 import { isStarAuxiliaryMember, Member } from '../types';
 import type { Da02MemberMeta } from '../types/da02';
+import { getDisplayMemberCode } from '../types/da02';
 import { NsvBadge } from './NsvBadge';
 import { describeDuplicate, type DuplicateInfo } from '../utils/duplicates';
 
@@ -76,7 +77,7 @@ export const MemberCard = React.memo<MemberCardProps>(
       sheetStatus === 'Qua đời' ||
       sheetStatus === 'Không sử dụng';
 
-    const memberCode = meta?.memberCode?.trim();
+    const memberCode = getDisplayMemberCode(m.id, meta);
     const familyCode = meta?.familyCode?.trim();
     const homeCare = meta?.homeCareStatus?.trim();
     const address = meta?.address?.trim();

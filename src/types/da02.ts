@@ -182,3 +182,18 @@ export function formatDa02MemberCode(prefix: string, seq: number): string {
   const cleanPrefix = (prefix || 'PNP').toUpperCase().replace(/[^A-Z0-9]/g, '');
   return `${cleanPrefix}-${String(Math.max(1, seq)).padStart(4, '0')}`;
 }
+
+/**
+ * Resolves a member's displayable Mã định danh (e.g. `PNP-0001`).
+ * Checks `meta?.memberCode` first, then falls back to decoding `sheet_<prefix>_<num>` IDs
+ * so the code stays visible even on a new device before `localStorage` is populated.
+ */
+export function getDisplayMemberCode(memberId: string, meta?: Da02MemberMeta): string {
+  const direct = (meta?.memberCode || '').trim();
+  if (direct) return direct;
+  const m = String(memberId || '').match(/^sheet_([a-z0-9]+)_(\d+)$/i);
+  if (m) {
+    return `${m[1].toUpperCase()}-${m[2]}`;
+  }
+  return '';
+}

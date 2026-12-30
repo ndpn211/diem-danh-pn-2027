@@ -21,6 +21,7 @@ import {
   Member,
   MemberKind,
 } from '../types';
+import { getDisplayMemberCode, type Da02MemberMeta } from '../types/da02';
 import {
   compareGroupsNatural,
   compareMembersByGroupThenNameAZ,
@@ -45,6 +46,7 @@ interface MeetingCheckinModalProps {
   meeting: MeetingItem | null;
   weekLabel: string;
   members: Member[];
+  memberMeta?: Record<string, Da02MemberMeta>;
   groups: string[];
   initialGroupFilter: string;
   initialKindFilter?: 'all' | MemberKind;
@@ -64,6 +66,7 @@ export const MeetingCheckinModal: React.FC<MeetingCheckinModalProps> = ({
   meeting,
   weekLabel,
   members,
+  memberMeta = {},
   groups,
   initialGroupFilter,
   initialKindFilter = 'all',
@@ -141,7 +144,7 @@ export const MeetingCheckinModal: React.FC<MeetingCheckinModalProps> = ({
           return false;
         }
         if (q) {
-          const hay = normalizeVN(`${m.fullName} ${m.group} ${m.category}`);
+          const hay = normalizeVN(`${m.fullName} ${getDisplayMemberCode(m.id, memberMeta[m.id])} ${m.group} ${m.category}`);
           if (!hay.includes(q)) return false;
         }
         return true;

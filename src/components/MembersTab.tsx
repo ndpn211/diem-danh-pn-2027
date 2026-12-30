@@ -28,7 +28,7 @@ import {
   MEMBER_CATEGORIES,
   MembershipStatus,
 } from '../types';
-import type { Da02MemberMeta } from '../types/da02';
+import { getDisplayMemberCode, type Da02MemberMeta } from '../types/da02';
 import { clampYear, MIN_YEAR } from '../utils/year';
 import { BaptismHistoryModal } from './BaptismHistoryModal';
 import { ConfirmModal } from './ConfirmModal';
@@ -412,17 +412,27 @@ export const MembersTab: React.FC<MembersTabProps> = ({
           return false;
         }
       }
-      if (
-        q &&
-        !m.fullName.toLowerCase().includes(q) &&
-        !m.phone.toLowerCase().includes(q) &&
-        !m.note.toLowerCase().includes(q)
-      ) {
-        return false;
+      if (q) {
+        const meta = memberMeta[m.id];
+        const haystack = [
+          m.fullName,
+          m.phone,
+          m.note,
+          getDisplayMemberCode(m.id, meta),
+          meta?.address ?? '',
+          meta?.familyCode ?? '',
+          meta?.homeCareStatus ?? '',
+          meta?.status ?? '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) {
+          return false;
+        }
       }
       return true;
     });
-  }, [members, searchQuery, groupFilter]);
+  }, [members, searchQuery, groupFilter, memberMeta]);
 
   const categoryCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -1661,6 +1671,49 @@ export const MembersTab: React.FC<MembersTabProps> = ({
               onSubmit={handleSubmit}
               className="flex-1 overflow-y-auto pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 py-3 landscape:py-2.5 lg:landscape:py-4 space-y-2.5 sm:space-y-3.5 landscape:space-y-0 landscape:grid landscape:grid-cols-3 landscape:gap-x-3 landscape:gap-y-2.5 landscape:content-start"
             >
+              {editingMember && (() => {
+                const em = memberMeta[editingMember.id];
+                const displayCode = getDisplayMemberCode(editingMember.id, em);
+                const rows: { label: string; value: string; mono?: boolean }[] = [];
+                if (displayCode) rows.push({ label: 'Mã định danh', value: displayCode, mono: true });
+                if (em?.status) rows.push({ label: 'Trạng thái Sheet', value: em.status });
+                if (em?.smallGroupName) rows.push({ label: 'Tổ nhỏ (Sheet)', value: em.smallGroupName });
+                if (em?.familyCode) rows.push({ label: 'Mã gia đình', value: em.familyCode, mono: true });
+                if (em?.homeCareStatus) rows.push({ label: 'Tình trạng tư gia', value: em.homeCareStatus });
+                if (em?.baptismYear) rows.push({ label: 'Năm báp-tem', value: String(em.baptismYear) });
+                if (em?.isStudent) rows.push({ label: 'Sinh viên', value: 'Đang là sinh viên' });
+                if (em?.address) rows.push({ label: 'Địa chỉ', value: em.address });
+                if (rows.length === 0) return null;
+                return (
+                  <div className="landscape:col-span-3 rounded-2xl bg-m3-surface-high/70 border border-m3-outline-variant/50 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-m3-on-variant">
+                        Thông tin từ Google Sheet (DA02)
+                      </span>
+                      {displayCode && (
+                        <span className="px-2 py-0.5 rounded bg-m3-primary-container text-m3-on-primary-container font-mono text-[11px] font-bold">
+                          {displayCode}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                      {rows.map((r) => (
+                        <div key={r.label} className="flex items-baseline gap-1.5 min-w-0">
+                          <span className="text-m3-on-variant shrink-0">{r.label}:</span>
+                          <span
+                            className={`text-m3-on-surface font-medium break-words min-w-0 ${
+                              r.mono ? 'font-mono' : ''
+                            }`}
+                          >
+                            {r.value}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="landscape:col-span-2">
                 <label className="block text-xs font-semibold text-m3-on-variant mb-1">
                   Họ và tên <span className="text-m3-error">*</span>
