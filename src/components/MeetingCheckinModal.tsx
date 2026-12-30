@@ -13,7 +13,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  getAttendanceList,
   isAttending,
   isInStudentDorm,
   isStarAuxiliaryMember,
@@ -150,21 +149,31 @@ export const MeetingCheckinModal: React.FC<MeetingCheckinModalProps> = ({
         return true;
       })
       .sort(compareMembersByGroupThenNameAZ);
-  }, [members, groupFilter, categoryFilter, search]);
+  }, [members, groupFilter, categoryFilter, search, memberMeta]);
+
+  const isSecondaryCheckin = (m: Member) =>
+    isStarAuxiliaryMember(m) || memberMeta[m.id]?.status === 'Đang ở DS phụ';
 
   const kindCounts = useMemo(
-    () => ({
-      all: kindBaseMembers.length,
-      official: getAttendanceList(kindBaseMembers, 'official').length,
-      secondary: getAttendanceList(kindBaseMembers, 'secondary').length,
-    }),
-    [kindBaseMembers]
+    () => {
+      let secondary = 0;
+      for (const m of kindBaseMembers) {
+        if (isSecondaryCheckin(m)) secondary++;
+      }
+      return {
+        all: kindBaseMembers.length,
+        official: kindBaseMembers.length - secondary,
+        secondary,
+      };
+    },
+    [kindBaseMembers, memberMeta]
   );
 
-  const filteredMembers = useMemo(
-    () => getAttendanceList(kindBaseMembers, kindFilter),
-    [kindBaseMembers, kindFilter]
-  );
+  const filteredMembers = useMemo(() => {
+    if (kindFilter === 'secondary') return kindBaseMembers.filter((m) => isSecondaryCheckin(m));
+    if (kindFilter === 'official') return kindBaseMembers.filter((m) => !isSecondaryCheckin(m));
+    return kindBaseMembers;
+  }, [kindBaseMembers, kindFilter, memberMeta]);
 
   const editableFilteredIds = useMemo(
     () => (isViewer ? [] : filteredMembers.filter((m) => canEditGroup(m.group)).map((m) => m.id)),

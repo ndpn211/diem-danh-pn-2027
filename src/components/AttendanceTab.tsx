@@ -274,19 +274,24 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
   }, [members, activeMonthKey, memberMeta]);
 
   const filteredMembers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return members
-      .filter((m) => {
-        const status = getMemberStatusForMonth(m, activeMonthKey);
-        if (status === 'left') return false;
-        if (groupFilter !== 'ALL' && m.group !== groupFilter) return false;
-        if (q && !m.fullName.toLowerCase().includes(q) && !m.category.toLowerCase().includes(q)) {
-          return false;
-        }
-        return true;
-      })
-      .sort(compareMembersByGroupThenNameAZ);
-  }, [members, activeMonthKey, groupFilter, searchQuery]);
+    const q = searchQuery.trim().normalize('NFC').toLowerCase();
+    return activeMonthMembers.filter((m) => {
+      if (groupFilter !== 'ALL' && m.group !== groupFilter) return false;
+      if (q) {
+        const meta = memberMeta[m.id];
+        const hay = [
+          m.fullName,
+          m.category,
+          getDisplayMemberCode(m.id, meta, m.note),
+        ]
+          .join(' ')
+          .normalize('NFC')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [activeMonthMembers, groupFilter, searchQuery, memberMeta]);
 
   const editableFilteredIds = useMemo(
     () => filteredMembers.filter((m) => canEditGroup(m.group)).map((m) => m.id),
@@ -328,14 +333,16 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
       lifeStudy: 0,
     };
     const recs = weekDoc?.records ?? {};
-    getChurchReportMembers(filteredMembers).forEach((m) => {
-      const mask = recs[m.id] ?? 0;
-      MEETINGS.forEach((mt) => {
-        if (isAttending(mask, mt.bit)) totals[mt.key] += 1;
+    getChurchReportMembers(filteredMembers)
+      .filter((m) => memberMeta[m.id]?.status !== 'Đang ở DS phụ')
+      .forEach((m) => {
+        const mask = recs[m.id] ?? 0;
+        MEETINGS.forEach((mt) => {
+          if (isAttending(mask, mt.bit)) totals[mt.key] += 1;
+        });
       });
-    });
     return totals;
-  }, [filteredMembers, weekDoc]);
+  }, [filteredMembers, weekDoc, memberMeta]);
 
   const weeklyTargetPills = useMemo(() => {
     const yearDoc = targets[weekInfo.year];
@@ -735,7 +742,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
           {/* 8th Card: Báp-têm (auto-synced with MembersTab, StatsTab & TargetsTab) */}
           {(() => {
             const monthPrefix = `${weekInfo.year}-${String(weekInfo.month).padStart(2, '0')}`;
-            const bapCount = members.filter((m) => {
+            const bapCount = activeMonthMembers.filter((m) => {
               if (groupFilter !== 'ALL' && m.group !== groupFilter) return false;
               return (m.baptismDate || '').startsWith(monthPrefix);
             }).length;
