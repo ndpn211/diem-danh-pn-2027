@@ -418,7 +418,7 @@ export const MembersTab: React.FC<MembersTabProps> = ({
           m.fullName,
           m.phone,
           m.note,
-          getDisplayMemberCode(m.id, meta),
+          getDisplayMemberCode(m.id, meta, m.note),
           meta?.address ?? '',
           meta?.familyCode ?? '',
           meta?.homeCareStatus ?? '',

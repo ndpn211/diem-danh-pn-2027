@@ -68,6 +68,7 @@ import {
 import { getWeekInfoFromKey, shiftWeekKey } from '../utils/dates';
 import { compareGroupsNatural } from '../utils/sort';
 import { loadDa02State } from '../services/da02Store';
+import { getDisplayMemberCode } from '../types/da02';
 import {
   buildAttendanceCellUpserts,
   buildMemberEditCellUpserts,
@@ -1021,7 +1022,7 @@ export function useAppData() {
         workspaceId: activeWorkspaceId,
         weekKey,
         member,
-        memberCode: da02.memberMeta[member.id]?.memberCode,
+        memberCode: getDisplayMemberCode(member.id, da02.memberMeta[member.id], member.note),
         bit,
         present: (nextMask & bit) !== 0,
       });
@@ -1154,7 +1155,7 @@ export function useAppData() {
           workspaceId: activeWorkspaceId,
           weekKey,
           member: m,
-          memberCode: da02.memberMeta[m.id]?.memberCode,
+          memberCode: getDisplayMemberCode(m.id, da02.memberMeta[m.id], m.note),
           bit,
           present,
         });

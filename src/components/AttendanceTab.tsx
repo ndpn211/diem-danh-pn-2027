@@ -903,13 +903,13 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                               </span>
                             )}
                           </div>
-                          <div className="text-[0.65rem] sm:text-xs text-m3-on-variant truncate landscape:max-lg:hidden flex items-center gap-1.5">
-                            {memberMeta[member.id]?.memberCode && (
-                              <span className="font-mono text-[0.6rem] font-semibold px-1 rounded bg-m3-surface-high text-m3-on-variant border border-m3-outline-variant/50 shrink-0">
-                                {memberMeta[member.id].memberCode}
+                          <div className="text-[0.65rem] sm:text-xs text-m3-on-variant truncate flex items-center gap-1.5">
+                            {getDisplayMemberCode(member.id, memberMeta[member.id], member.note) && (
+                              <span className="font-mono text-[0.6rem] font-semibold px-1 rounded bg-m3-surface-high text-m3-on-variant border border-m3-outline-variant/50 shrink-0 tabular-nums">
+                                {getDisplayMemberCode(member.id, memberMeta[member.id], member.note)}
                               </span>
                             )}
-                            <span className="truncate">{member.group} · {member.category}</span>
+                            <span className="truncate landscape:max-lg:hidden">{member.group} · {member.category}</span>
                           </div>
                         </button>
                       </td>

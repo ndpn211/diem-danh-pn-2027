@@ -185,15 +185,37 @@ export function formatDa02MemberCode(prefix: string, seq: number): string {
 
 /**
  * Resolves a member's displayable Mã định danh (e.g. `PNP-0001`).
- * Checks `meta?.memberCode` first, then falls back to decoding `sheet_<prefix>_<num>` IDs
- * so the code stays visible even on a new device before `localStorage` is populated.
+ * Priority:
+ *  1. `meta?.memberCode` (local DA02 metadata)
+ *  2. `[PNP-0001]` tag persisted in Firestore `member.note` (works across all devices)
+ *  3. Decoding `sheet_<prefix>_<num>` from `member.id`
  */
-export function getDisplayMemberCode(memberId: string, meta?: Da02MemberMeta): string {
+export function getDisplayMemberCode(
+  memberId: string,
+  meta?: Da02MemberMeta,
+  note?: string
+): string {
   const direct = (meta?.memberCode || '').trim();
   if (direct) return direct;
+  if (note) {
+    const tag = note.match(/\[([A-Z]{2,8}-\d{3,6})\]/i);
+    if (tag) return tag[1].toUpperCase();
+  }
   const m = String(memberId || '').match(/^sheet_([a-z0-9]+)_(\d+)$/i);
   if (m) {
     return `${m[1].toUpperCase()}-${m[2]}`;
   }
   return '';
+}
+
+/**
+ * Strips the persisted `[PNP-0001]` sync tag from `member.note` for clean display
+ * (since the ID code is already shown as its own monospace badge).
+ */
+export function stripMemberCodeTag(note?: string): string {
+  if (!note) return '';
+  return note
+    .replace(/\s*·?\s*\[[A-Z]{2,8}-\d{3,6}\]\s*·?\s*/gi, ' · ')
+    .replace(/^\s*·\s*|\s*·\s*$/g, '')
+    .trim();
 }

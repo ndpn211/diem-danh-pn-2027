@@ -323,7 +323,13 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
             ? 'Nữ'
             : nextMeta[memberId]?.gender;
 
-        const noteStr = (item.note || '').trim() || matched?.note || '';
+        const rawNoteStr = (item.note || '').trim() || matched?.note || '';
+        const hasCodeTag = /\[[A-Z]{2,8}-\d{3,6}\]/i.test(rawNoteStr);
+        const noteStr = code && !hasCodeTag
+          ? rawNoteStr
+            ? `[${code}] · ${rawNoteStr}`
+            : `[${code}]`
+          : rawNoteStr;
         const isDorm = Boolean(
           item.isStudent ||
           noteStr.toLowerCase().includes('nhà sinh viên') ||

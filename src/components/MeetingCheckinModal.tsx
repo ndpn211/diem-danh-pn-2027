@@ -144,7 +144,7 @@ export const MeetingCheckinModal: React.FC<MeetingCheckinModalProps> = ({
           return false;
         }
         if (q) {
-          const hay = normalizeVN(`${m.fullName} ${getDisplayMemberCode(m.id, memberMeta[m.id])} ${m.group} ${m.category}`);
+          const hay = normalizeVN(`${m.fullName} ${getDisplayMemberCode(m.id, memberMeta[m.id], m.note)} ${m.group} ${m.category}`);
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -640,16 +640,21 @@ export const MeetingCheckinModal: React.FC<MeetingCheckinModalProps> = ({
                             {idx + 1}.
                           </span>
                           {m.fullName}
-                          {isStarAuxiliaryMember(m) && (
+                          {(isStarAuxiliaryMember(m) || memberMeta[m.id]?.status === 'Đang ở DS phụ') && (
                             <span
-                              title="Trẻ em — không cộng vào mục tiêu tuần/tháng hay báo cáo gửi Hội Thánh"
-                              className="ml-1 inline-flex items-center rounded px-1.5 py-0.5 text-[0.6rem] font-semibold leading-none align-middle bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"
+                              title="Danh sách phụ — không cộng vào mục tiêu tuần/tháng hay báo cáo gửi Hội Thánh"
+                              className="ml-1 inline-flex items-center rounded px-1.5 py-0.5 text-[0.6rem] font-semibold leading-none align-middle bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300"
                             >
-                              Trẻ em
+                              DS phụ
                             </span>
                           )}
                         </div>
                         <div className="text-[0.65rem] sm:text-xs text-m3-on-variant flex items-center gap-1 mt-0.5 flex-wrap">
+                          {getDisplayMemberCode(m.id, memberMeta[m.id], m.note) && (
+                            <span className="font-mono text-[0.6rem] font-semibold px-1 rounded bg-m3-surface-high text-m3-on-variant border border-m3-outline-variant/50 shrink-0 tabular-nums">
+                              {getDisplayMemberCode(m.id, memberMeta[m.id], m.note)}
+                            </span>
+                          )}
                           <span className="truncate">{m.group}</span>
                           <span>·</span>
                           <span className="truncate">{m.category}</span>
