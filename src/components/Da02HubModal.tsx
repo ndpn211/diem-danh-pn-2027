@@ -202,7 +202,40 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
       const snap = await fetchSheetDirectory(syncConfig, workspace.id);
       const now = new Date().toISOString();
       if (snap.ok) {
-        const msg = `Đã tải danh mục từ "${snap.spreadsheetName || 'Sheet'}": ${snap.members?.length ?? 0} thành viên · ${snap.smallGroups?.length ?? 0} tổ nhỏ · ${snap.weekColumns?.length ?? 0} cột tuần.`;
+        // Bind real maDinhDanh from Sheet into da02State.memberMeta for unique fullName matches
+        const codeByUniqueName = new Map<string, string>();
+        const dupNames = new Set<string>();
+        const register = (rawName: string, rawCode: string) => {
+          const n = rawName.trim().replace(/\s+/g, ' ').toLowerCase();
+          const c = rawCode.trim().replace(/\s+/g, '').toUpperCase();
+          if (!n || !c || dupNames.has(n)) return;
+          const prev = codeByUniqueName.get(n);
+          if (prev && prev !== c) {
+            codeByUniqueName.delete(n);
+            dupNames.add(n);
+            return;
+          }
+          codeByUniqueName.set(n, c);
+        };
+        (snap.members ?? []).forEach((m) => register(m.fullName, m.maDinhDanh || m.memberCode));
+        (snap.idDirectory ?? []).forEach((d) => register(d.fullName, d.maDinhDanh || d.memberCode));
+
+        let boundCount = 0;
+        const nextMeta = { ...da02State.memberMeta };
+        members.forEach((m) => {
+          const n = m.fullName.trim().replace(/\s+/g, ' ').toLowerCase();
+          const realCode = codeByUniqueName.get(n);
+          if (realCode && nextMeta[m.id]?.memberCode !== realCode) {
+            nextMeta[m.id] = { ...(nextMeta[m.id] ?? { memberCode: realCode }), memberCode: realCode };
+            boundCount++;
+          }
+        });
+        if (boundCount > 0) {
+          const saved = saveDa02State({ ...da02State, memberMeta: nextMeta });
+          onDa02StateChange(saved);
+        }
+
+        const msg = `Đã tải danh mục từ "${snap.spreadsheetName || 'Sheet'}" (cột mã ${snap.mainIdColLetter || 'M'}): ${snap.members?.length ?? 0} thành viên · ${snap.smallGroups?.length ?? 0} tổ nhỏ · ${snap.weekColumns?.length ?? 0} cột tuần${boundCount > 0 ? ` · Đã khớp ${boundCount} mã định danh` : ''}.`;
         updateSyncConfig({
           lastSyncAt: now,
           lastSyncStatus: 'ok',
@@ -1276,6 +1309,22 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                         {syncConfig.lastReport.skippedProtected.map((s) => (
                           <li key={s}>{s}</li>
                         ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {syncConfig.lastReport?.warnings && syncConfig.lastReport.warnings.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                        Cảnh báo bỏ qua để tránh lệch dòng ({syncConfig.lastReport.warnings.length}):
+                      </div>
+                      <ul className="list-disc list-inside text-[10px] space-y-0.5 text-amber-900 dark:text-amber-200">
+                        {syncConfig.lastReport.warnings.slice(0, 15).map((w, idx) => (
+                          <li key={`${idx}-${w}`}>{w}</li>
+                        ))}
+                        {syncConfig.lastReport.warnings.length > 15 && (
+                          <li>+{syncConfig.lastReport.warnings.length - 15} cảnh báo khác</li>
+                        )}
                       </ul>
                     </div>
                   )}

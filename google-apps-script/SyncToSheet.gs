@@ -203,32 +203,146 @@ function resolveWeekStartCol_(mainSheet, query, cachedWeeks) {
   return -1;
 }
 
+function normalizeCode_(val) {
+  return String(val || '').trim().replace(/\s+/g, '').toUpperCase();
+}
+
+function normalizeName_(val) {
+  return String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 /**
- * Builds lightweight row lookup maps (memberCode -> row, fullName -> row) using ONLY getLastRow().
+ * Auto-detects the `MÃ ĐỊNH DANH` column on `DANH SÁCH CHÍNH` by checking row 4 headers
+ * (e.g. col M = 13 on `Bản sao của DA02_PN16_TAN_PHU_2027`, or col C = 3 on layouts that place it in C).
+ */
+function detectMainIdColumn_(sheet) {
+  try {
+    var headers = sheet.getRange(4, 1, 1, 15).getValues()[0];
+    for (var i = 0; i < headers.length; i++) {
+      var h = String(headers[i] || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'D')
+        .toUpperCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (h.indexOf('MA DINH DANH') !== -1) {
+        return i + 1;
+      }
+    }
+    // Fallback: inspect sample cells in col M (13) vs col C (3)
+    var sampleRows = Math.min(20, Math.max(1, sheet.getLastRow() - 6));
+    var colM = sheet.getRange(7, 13, sampleRows, 1).getValues();
+    var colC = sheet.getRange(7, 3, sampleRows, 1).getValues();
+    var codeRe = /^[A-Z]{2,8}[-_]\d+/i;
+    var mHits = 0;
+    var cHits = 0;
+    for (var r = 0; r < sampleRows; r++) {
+      if (codeRe.test(String(colM[r][0] || '').trim())) mHits++;
+      if (codeRe.test(String(colC[r][0] || '').trim())) cHits++;
+    }
+    if (cHits > mHits) return 3;
+    return 13;
+  } catch (err) {
+    return 13;
+  }
+}
+
+/**
+ * Builds dynamic row lookup maps (`maDinhDanh -> actualRow`, unique `fullName -> actualRow`)
+ * strictly from row 7 to `Math.min(maxRow, sheet.getLastRow())` WITHOUT pre-filtering blank rows.
  */
 function buildMemberRowLookup_(sheet, sheetName) {
   var maxRow = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 520 : 500;
   var lastRow = Math.min(maxRow, sheet.getLastRow());
   var byCode = {};
   var byName = {};
-  if (lastRow < 7) return { byCode: byCode, byName: byName, lastRow: 6 };
+  var duplicateNames = {};
+  var codeCol = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 1 : detectMainIdColumn_(sheet);
+  var nameCol = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 2 : 5; // B vs E
+
+  if (lastRow < 7) {
+    return {
+      byCode: byCode,
+      byName: byName,
+      duplicateNames: duplicateNames,
+      lastRow: 6,
+      codeCol: codeCol,
+      nameCol: nameCol,
+    };
+  }
 
   var numRows = lastRow - 7 + 1;
-  var codeCol = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 1 : 13; // A vs M
-  var nameCol = sheetName === 'TẠO MÃ ĐỊNH DANH' ? 2 : 5;  // B vs E
-
   var codes = sheet.getRange(7, codeCol, numRows, 1).getValues();
   var names = sheet.getRange(7, nameCol, numRows, 1).getValues();
 
   for (var i = 0; i < numRows; i++) {
-    var rowNum = 7 + i;
-    var c = String(codes[i][0] || '').trim().toUpperCase();
-    var n = String(names[i][0] || '').trim().toLowerCase();
-    if (c && byCode[c] === undefined) byCode[c] = rowNum;
-    if (n && byName[n] === undefined) byName[n] = rowNum;
+    var rowNum = 7 + i; // Exact sheet row (1-based), blank rows preserved!
+    var c = normalizeCode_(codes[i][0]);
+    var n = normalizeName_(names[i][0]);
+    if (c && byCode[c] === undefined) {
+      byCode[c] = rowNum;
+    }
+    if (n) {
+      if (byName[n] !== undefined || duplicateNames[n]) {
+        duplicateNames[n] = true;
+        delete byName[n];
+      } else {
+        byName[n] = rowNum;
+      }
+    }
   }
 
-  return { byCode: byCode, byName: byName, lastRow: lastRow };
+  return {
+    byCode: byCode,
+    byName: byName,
+    duplicateNames: duplicateNames,
+    lastRow: lastRow,
+    codeCol: codeCol,
+    nameCol: nameCol,
+  };
+}
+
+/**
+ * Resolves exact sheet row strictly by `maDinhDanh` (or unique `fullName` ONLY when `maDinhDanh` is empty).
+ * Never guesses or falls back to a fixed row number if `maDinhDanh` does not match!
+ */
+function resolveMemberRow_(item, lk, report, sheetName) {
+  var rawCode = item.maDinhDanh || item.memberCode || item.memberId || '';
+  var codeKey = normalizeCode_(rawCode);
+  var nameKey = normalizeName_(item.fullName || '');
+
+  if (codeKey) {
+    if (lk.byCode[codeKey] !== undefined) {
+      return lk.byCode[codeKey];
+    }
+    report.warnings.push(
+      'Không tìm thấy mã định danh "' + rawCode + '" (cột ' + colToLetter_(lk.codeCol) + ') trên ' + sheetName + ' — đã bỏ qua để tránh ghi nhầm dòng.'
+    );
+    return -1;
+  }
+
+  if (nameKey) {
+    if (lk.duplicateNames[nameKey]) {
+      report.warnings.push(
+        'Trùng họ tên "' + item.fullName + '" trên ' + sheetName + ' và thiếu mã định danh — đã bỏ qua để tránh ghi nhầm người.'
+      );
+      return -1;
+    }
+    if (lk.byName[nameKey] !== undefined) {
+      return lk.byName[nameKey];
+    }
+    report.warnings.push(
+      'Không tìm thấy "' + item.fullName + '" trên ' + sheetName + ' — đã bỏ qua.'
+    );
+    return -1;
+  }
+
+  report.warnings.push(
+    'Thiếu mã định danh (maDinhDanh) khi ghi vào ' + sheetName + ' — đã bỏ qua để tránh lệch dòng.'
+  );
+  return -1;
 }
 
 /**
@@ -294,10 +408,10 @@ function safeWriteColumn_(sheet, sheetName, colIndex, startRow, values2D, report
 /**
  * Mode 1: `action: "upsertCells"`
  * Fast cell-level upsert (chạm đâu ghi đó).
- * Accepts `body.cells`: array of:
- *   - { sheet, a1, value }
- *   - { sheet, row, col, value }
- *   - { sheet, memberCode, fullName, col | colLetter | (weekLabel + meetingOffset), value }
+ * For `DANH SÁCH CHÍNH` & `TẠO MÃ ĐỊNH DANH`:
+ *   - NEVER trusts a fixed `row` from the App — ALWAYS resolves `rowThựcTế` dynamically via `maDinhDanh`!
+ * For `ĐẶT TÊN TỔ NHỎ`:
+ *   - Allows `{ sheet, row, col, value }` or `{ sheet, a1, value }` inside `B2:C21`.
  */
 function handleUpsertCells_(ss, body) {
   var cells = Array.isArray(body.cells) ? body.cells : [];
@@ -335,13 +449,14 @@ function handleUpsertCells_(ss, body) {
       continue;
     }
 
-    var row = Number(item.row) || 0;
+    var isMemberSheet = sheetName === 'DANH SÁCH CHÍNH' || sheetName === 'TẠO MÃ ĐỊNH DANH';
+    var row = isMemberSheet ? 0 : (Number(item.row) || 0);
     var col = Number(item.col) || 0;
 
     if (item.a1) {
       var parsed = parseA1_(item.a1);
       if (parsed) {
-        row = parsed.row;
+        if (!isMemberSheet) row = parsed.row;
         col = parsed.col;
       }
     }
@@ -362,23 +477,19 @@ function handleUpsertCells_(ss, body) {
       }
     }
 
-    // Resolve row from memberCode / fullName if row not directly provided
-    if (!row && (item.memberCode || item.fullName) && (sheetName === 'DANH SÁCH CHÍNH' || sheetName === 'TẠO MÃ ĐỊNH DANH')) {
+    // ALWAYS resolve actual row dynamically from live Sheet for member sheets (never trust fixed row!)
+    if (isMemberSheet) {
       if (!lookupCache[sheetName]) {
         lookupCache[sheetName] = buildMemberRowLookup_(sheet, sheetName);
       }
-      var lk = lookupCache[sheetName];
-      var codeKey = String(item.memberCode || '').trim().toUpperCase();
-      var nameKey = String(item.fullName || '').trim().toLowerCase();
-      if (codeKey && lk.byCode[codeKey] !== undefined) {
-        row = lk.byCode[codeKey];
-      } else if (nameKey && lk.byName[nameKey] !== undefined) {
-        row = lk.byName[nameKey];
+      row = resolveMemberRow_(item, lookupCache[sheetName], report, sheetName);
+      if (row < 7) {
+        continue;
       }
     }
 
     if (!row || !col) {
-      report.warnings.push('Bỏ qua ô không xác định vị trí tại ' + sheetName + ' (' + (item.memberCode || item.fullName || item.a1 || '?') + ').');
+      report.warnings.push('Bỏ qua ô không xác định vị trí tại ' + sheetName + ' (' + (item.maDinhDanh || item.memberCode || item.fullName || item.a1 || '?') + ').');
       continue;
     }
 
@@ -421,10 +532,7 @@ function handleUpsertCells_(ss, body) {
 /**
  * Mode 2: `action: "syncWeek"`
  * Syncs ONLY the selected week on `DANH SÁCH CHÍNH` (reads only up to getLastRow()).
- * Supports:
- *  - body.weekLabel (e.g. "TUẦN 1 (28/12/2026 - 03/01/2027)") or body.dateRange or body.startCol
- *  - body.rows: [{ memberCode, fullName, cn, pa, diTg, duocTg, tn, bc, ntt, ncss }]
- *  - Optional body.meetingOffset (0..12) to write ONLY 1 specific meeting column within the week.
+ * Strictly resolves each member's row via `maDinhDanh` (never fixed row index!).
  */
 function handleSyncWeek_(ss, body) {
   var report = {
@@ -494,16 +602,12 @@ function handleSyncWeek_(ss, body) {
     fieldDefs = fieldDefs.filter(function (f) { return f.offset === singleOff; });
   }
 
-  // Pre-match rows once
+  // Strictly match each record by maDinhDanh (or unique fullName if maDinhDanh omitted)
   var matchedRowIndices = [];
   var seenRow = {};
   for (var r = 0; r < rows.length; r++) {
     var rec = rows[r];
-    var code = String(rec.memberCode || '').trim().toUpperCase();
-    var name = String(rec.fullName || '').trim().toLowerCase();
-    var rowNum = (code && lookup.byCode[code] !== undefined)
-      ? lookup.byCode[code]
-      : (name && lookup.byName[name] !== undefined ? lookup.byName[name] : -1);
+    var rowNum = resolveMemberRow_(rec, lookup, report, 'DANH SÁCH CHÍNH');
     if (rowNum >= startRow && rowNum <= lookup.lastRow) {
       matchedRowIndices.push({ idx: rowNum - startRow, rec: rec });
       if (!seenRow[rowNum]) {
@@ -553,11 +657,12 @@ function handleSyncWeek_(ss, body) {
 /**
  * Lightweight data reader for `doGet` and `action: "getData"`:
  * Reads ONLY up to `getLastRow()` on each of the 3 tabs.
+ * Preserves exact 1-based sheet row numbers (starting from row 7) WITHOUT pre-filtering blank rows.
  */
 function buildLightweightSnapshot_(ss) {
   var result = {
     ok: true,
-    service: 'Diem Danh PN 2027 — Fast Sheet Sync (upsertCells + syncWeek)',
+    service: 'Diem Danh PN 2027 — Fast Sheet Sync (maDinhDanh-locked upsertCells + syncWeek)',
     spreadsheetName: ss.getName(),
     allowedRanges: {
       'TẠO MÃ ĐỊNH DANH': ['B7:D520', 'G7:I520'],
@@ -568,6 +673,7 @@ function buildLightweightSnapshot_(ss) {
     idDirectory: [],
     members: [],
     weekColumns: [],
+    mainIdColLetter: 'M',
     timestamp: new Date().toISOString(),
   };
 
@@ -578,11 +684,12 @@ function buildLightweightSnapshot_(ss) {
     if (grpLast >= 2) {
       var grpVals = grpSheet.getRange(2, 1, grpLast - 1, 4).getValues();
       for (var g = 0; g < grpVals.length; g++) {
+        var rowNumG = 2 + g;
         var gName = String(grpVals[g][1] || '').trim();
         var gLeader = String(grpVals[g][2] || '').trim();
         if (!gName && !gLeader) continue;
         result.smallGroups.push({
-          row: 2 + g,
+          row: rowNumG,
           index: Number(grpVals[g][0]) || (g + 1),
           name: gName,
           leader: gLeader,
@@ -599,11 +706,13 @@ function buildLightweightSnapshot_(ss) {
     if (idLast >= 7) {
       var idVals = idSheet.getRange(7, 1, idLast - 6, 9).getValues();
       for (var i = 0; i < idVals.length; i++) {
+        var rowNumId = 7 + i; // Exact row on sheet (blank rows not removed before index)
         var code = String(idVals[i][0] || '').trim();
         var name = String(idVals[i][1] || '').trim();
         if (!code && !name) continue;
         result.idDirectory.push({
-          row: 7 + i,
+          row: rowNumId,
+          maDinhDanh: code,
           memberCode: code,
           fullName: name,
           gender: String(idVals[i][2] || '').trim(),
@@ -619,15 +728,20 @@ function buildLightweightSnapshot_(ss) {
   // 3. DANH SÁCH CHÍNH (A7:M{lastRow}, max row 500) + Row 2 week map
   var mainSheet = ss.getSheetByName('DANH SÁCH CHÍNH');
   if (mainSheet) {
+    var idCol = detectMainIdColumn_(mainSheet);
+    result.mainIdColLetter = colToLetter_(idCol);
     var mainLast = Math.min(500, mainSheet.getLastRow());
     if (mainLast >= 7) {
-      var mainVals = mainSheet.getRange(7, 1, mainLast - 6, 13).getValues();
+      var width = Math.max(13, idCol);
+      var mainVals = mainSheet.getRange(7, 1, mainLast - 6, width).getValues();
       for (var m = 0; m < mainVals.length; m++) {
-        var mCode = String(mainVals[m][12] || '').trim();
-        var mName = String(mainVals[m][4] || '').trim();
+        var rowNumM = 7 + m; // Exact row on sheet (starts strictly at row 7)
+        var mCode = String(mainVals[m][idCol - 1] || '').trim();
+        var mName = String(mainVals[m][4] || '').trim(); // Col E = Họ & Tên (đầy đủ)
         if (!mCode && !mName) continue;
         result.members.push({
-          row: 7 + m,
+          row: rowNumM,
+          maDinhDanh: mCode,
           memberCode: mCode,
           fullName: mName,
           familyCode: String(mainVals[m][0] || '').trim(),

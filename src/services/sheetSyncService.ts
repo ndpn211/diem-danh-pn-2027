@@ -12,7 +12,7 @@
  */
 
 import { AttendanceWeekDoc, Member, getMemberKind, isAttending } from '../types';
-import { Da02MemberMeta, Da02SmallGroupDef, Da02WorkspaceMeta, Da02WorkspaceState, formatDa02MemberCode } from '../types/da02';
+import { Da02MemberMeta, Da02SmallGroupDef, Da02WorkspaceMeta, Da02WorkspaceState } from '../types/da02';
 import { Da02WeekInfo, getDa02CalendarWeeks } from '../utils/calendar2027';
 import { getEffectiveHomeVisit } from '../utils/da02Attendance';
 import { getWeekInfoFromKey } from '../utils/dates';
@@ -23,6 +23,7 @@ export interface SheetCellUpsert {
   row?: number;
   col?: number;
   colLetter?: string;
+  maDinhDanh?: string;
   memberCode?: string;
   fullName?: string;
   weekLabel?: string;
@@ -41,9 +42,11 @@ export interface SheetWeekColumnInfo {
 export interface SheetDirectorySnapshot {
   ok: boolean;
   spreadsheetName?: string;
+  mainIdColLetter?: string;
   smallGroups?: Array<{ row: number; index: number; name: string; leader: string; fullName: string }>;
   idDirectory?: Array<{
     row: number;
+    maDinhDanh?: string;
     memberCode: string;
     fullName: string;
     gender: string;
@@ -54,6 +57,7 @@ export interface SheetDirectorySnapshot {
   }>;
   members?: Array<{
     row: number;
+    maDinhDanh?: string;
     memberCode: string;
     fullName: string;
     familyCode: string;
@@ -162,11 +166,17 @@ export function saveSheetSyncConfig(workspaceId: string, config: SheetSyncConfig
   return config;
 }
 
+function normalizeNameKey(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizeCodeKey(code?: string): string {
+  return String(code || '').trim().replace(/\s+/g, '').toUpperCase();
+}
+
 interface CachedSheetIndex {
-  mainRowByCode: Record<string, number>;
-  mainRowByName: Record<string, number>;
-  idRowByCode: Record<string, number>;
-  idRowByName: Record<string, number>;
+  /** Maps normalized fullName -> real maDinhDanh ONLY when the name is unique on the Sheet */
+  codeByUniqueName: Record<string, string>;
   weekStartColByLabel: Record<string, number>;
   weekColumns: SheetWeekColumnInfo[];
   updatedAt: string;
@@ -180,33 +190,44 @@ function loadCachedSheetIndex(workspaceId: string): CachedSheetIndex | null {
   try {
     const raw = localStorage.getItem(`${CACHE_KEY_PREFIX}${workspaceId}`);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedSheetIndex;
-    memoryIndexCache.set(workspaceId, parsed);
-    return parsed;
+    const parsed = JSON.parse(raw) as Partial<CachedSheetIndex>;
+    const normalized: CachedSheetIndex = {
+      codeByUniqueName: parsed.codeByUniqueName ?? {},
+      weekStartColByLabel: parsed.weekStartColByLabel ?? {},
+      weekColumns: parsed.weekColumns ?? [],
+      updatedAt: parsed.updatedAt ?? '',
+    };
+    memoryIndexCache.set(workspaceId, normalized);
+    return normalized;
   } catch {
     return null;
   }
 }
 
 function saveCachedSheetIndex(workspaceId: string, snapshot: SheetDirectorySnapshot): CachedSheetIndex {
-  const mainRowByCode: Record<string, number> = {};
-  const mainRowByName: Record<string, number> = {};
-  const idRowByCode: Record<string, number> = {};
-  const idRowByName: Record<string, number> = {};
+  const codeByUniqueName: Record<string, string> = {};
+  const duplicateNames = new Set<string>();
   const weekStartColByLabel: Record<string, number> = {};
 
+  const recordNameCode = (rawName: string, rawCode: string) => {
+    const n = normalizeNameKey(rawName);
+    const c = normalizeCodeKey(rawCode);
+    if (!n || !c) return;
+    if (duplicateNames.has(n)) return;
+    if (codeByUniqueName[n] && codeByUniqueName[n] !== c) {
+      delete codeByUniqueName[n];
+      duplicateNames.add(n);
+      return;
+    }
+    codeByUniqueName[n] = c;
+  };
+
   (snapshot.members ?? []).forEach((m) => {
-    const c = m.memberCode.trim().toUpperCase();
-    const n = m.fullName.trim().toLowerCase();
-    if (c) mainRowByCode[c] = m.row;
-    if (n) mainRowByName[n] = m.row;
+    recordNameCode(m.fullName, m.maDinhDanh || m.memberCode);
   });
 
   (snapshot.idDirectory ?? []).forEach((d) => {
-    const c = d.memberCode.trim().toUpperCase();
-    const n = d.fullName.trim().toLowerCase();
-    if (c) idRowByCode[c] = d.row;
-    if (n) idRowByName[n] = d.row;
+    recordNameCode(d.fullName, d.maDinhDanh || d.memberCode);
   });
 
   const weekColumns = snapshot.weekColumns ?? [];
@@ -215,10 +236,7 @@ function saveCachedSheetIndex(workspaceId: string, snapshot: SheetDirectorySnaps
   });
 
   const index: CachedSheetIndex = {
-    mainRowByCode,
-    mainRowByName,
-    idRowByCode,
-    idRowByName,
+    codeByUniqueName,
     weekStartColByLabel,
     weekColumns,
     updatedAt: snapshot.timestamp || new Date().toISOString(),
@@ -231,6 +249,23 @@ function saveCachedSheetIndex(workspaceId: string, snapshot: SheetDirectorySnaps
     // ignore quota errors
   }
   return index;
+}
+
+/**
+ * Resolves a member's real `maDinhDanh` from explicit metadata or unique Sheet directory match.
+ * NEVER fabricates a fake code from array index (`idx + 1`).
+ */
+export function resolveRealMaDinhDanh(
+  workspaceId: string,
+  fullName: string,
+  explicitCode?: string
+): string | undefined {
+  const direct = normalizeCodeKey(explicitCode);
+  if (direct) return direct;
+  const index = loadCachedSheetIndex(workspaceId);
+  if (!index) return undefined;
+  const fromUnique = index.codeByUniqueName[normalizeNameKey(fullName)];
+  return fromUnique || undefined;
 }
 
 async function postToAppsScript<T = SheetSyncReport>(
@@ -398,6 +433,8 @@ export function getMeetingOffsetsForBit(bit: number): number[] {
 
 /**
  * Builds targeted `upsertCells` payloads for a single attendance toggle or bulk change.
+ * NEVER sends a fixed `row` from the App — always sends `maDinhDanh` (and `fullName`)
+ * so `SyncToSheet.gs` dynamically resolves `maDinhDanh -> rowThựcTế` on the live Sheet.
  */
 export function buildAttendanceCellUpserts(params: {
   workspaceId: string;
@@ -414,12 +451,7 @@ export function buildAttendanceCellUpserts(params: {
 
   const dateRange = extractDateRangeFromLabel(week.label);
   const index = loadCachedSheetIndex(workspaceId);
-  const codeKey = (memberCode || '').trim().toUpperCase();
-  const nameKey = member.fullName.trim().toLowerCase();
-  const cachedRow =
-    (codeKey && index?.mainRowByCode[codeKey]) ||
-    (nameKey && index?.mainRowByName[nameKey]) ||
-    undefined;
+  const maDinhDanh = resolveRealMaDinhDanh(workspaceId, member.fullName, memberCode);
   const cachedStartCol = findCachedStartCol(index, week.label, dateRange);
 
   const cells: SheetCellUpsert[] = [];
@@ -428,48 +460,34 @@ export function buildAttendanceCellUpserts(params: {
     const offsets = getMeetingOffsetsForBit(bit);
     const val: 1 | '' = present ? 1 : '';
     for (const offset of offsets) {
-      if (cachedRow && cachedStartCol) {
-        cells.push({
-          sheet: 'DANH SÁCH CHÍNH',
-          row: cachedRow,
-          col: cachedStartCol + offset,
-          value: val,
-        });
-      } else {
-        cells.push({
-          sheet: 'DANH SÁCH CHÍNH',
-          memberCode: codeKey || undefined,
-          fullName: member.fullName,
-          weekLabel: week.label,
-          dateRange,
-          meetingOffset: offset,
-          value: val,
-        });
-      }
+      cells.push({
+        sheet: 'DANH SÁCH CHÍNH',
+        maDinhDanh,
+        memberCode: maDinhDanh,
+        fullName: member.fullName,
+        weekLabel: week.label,
+        dateRange,
+        startCol: cachedStartCol,
+        meetingOffset: offset,
+        value: val,
+      });
     }
   }
 
   if (homeVisitReceived !== undefined) {
     const offset = 3; // ĐƯỢC TG
     const val: 1 | '' = homeVisitReceived ? 1 : '';
-    if (cachedRow && cachedStartCol) {
-      cells.push({
-        sheet: 'DANH SÁCH CHÍNH',
-        row: cachedRow,
-        col: cachedStartCol + offset,
-        value: val,
-      });
-    } else {
-      cells.push({
-        sheet: 'DANH SÁCH CHÍNH',
-        memberCode: codeKey || undefined,
-        fullName: member.fullName,
-        weekLabel: week.label,
-        dateRange,
-        meetingOffset: offset,
-        value: val,
-      });
-    }
+    cells.push({
+      sheet: 'DANH SÁCH CHÍNH',
+      maDinhDanh,
+      memberCode: maDinhDanh,
+      fullName: member.fullName,
+      weekLabel: week.label,
+      dateRange,
+      startCol: cachedStartCol,
+      meetingOffset: offset,
+      value: val,
+    });
   }
 
   return cells;
@@ -477,6 +495,7 @@ export function buildAttendanceCellUpserts(params: {
 
 /**
  * Builds targeted `upsertCells` payloads when a member's profile is edited on UI.
+ * NEVER sends a fixed `row` — always identifies the member by `maDinhDanh` (and `fullName`).
  * Only touches unlocked columns:
  *  - `TẠO MÃ ĐỊNH DANH`: B (fullName), C (gender), D (birthYear), G (status), H (address), I (phone)
  *  - `DANH SÁCH CHÍNH`: A (familyCode), B (smallGroupName), C (homeCareStatus), D (smallGroupIndex)
@@ -488,18 +507,7 @@ export function buildMemberEditCellUpserts(params: {
   smallGroups?: Da02SmallGroupDef[];
 }): SheetCellUpsert[] {
   const { workspaceId, member, meta, smallGroups = [] } = params;
-  const index = loadCachedSheetIndex(workspaceId);
-  const codeKey = (meta?.memberCode || '').trim().toUpperCase();
-  const nameKey = member.fullName.trim().toLowerCase();
-
-  const idRow =
-    (codeKey && index?.idRowByCode[codeKey]) ||
-    (nameKey && index?.idRowByName[nameKey]) ||
-    undefined;
-  const mainRow =
-    (codeKey && index?.mainRowByCode[codeKey]) ||
-    (nameKey && index?.mainRowByName[nameKey]) ||
-    undefined;
+  const maDinhDanh = resolveRealMaDinhDanh(workspaceId, member.fullName, meta?.memberCode);
 
   const isSecondary = getMemberKind(member) === 'secondary';
   const statusVal = meta?.status ?? (isSecondary ? 'Đang ở DS phụ' : 'Đang ở DS chính');
@@ -514,11 +522,14 @@ export function buildMemberEditCellUpserts(params: {
 
   const pushIdCell = (col: number, value: string | number | undefined) => {
     if (value === undefined) return;
-    cells.push(
-      idRow
-        ? { sheet: 'TẠO MÃ ĐỊNH DANH', row: idRow, col, value }
-        : { sheet: 'TẠO MÃ ĐỊNH DANH', memberCode: codeKey || undefined, fullName: member.fullName, col, value }
-    );
+    cells.push({
+      sheet: 'TẠO MÃ ĐỊNH DANH',
+      maDinhDanh,
+      memberCode: maDinhDanh,
+      fullName: member.fullName,
+      col,
+      value,
+    });
   };
 
   pushIdCell(2, member.fullName); // B
@@ -530,11 +541,14 @@ export function buildMemberEditCellUpserts(params: {
 
   const pushMainCell = (col: number, value: string | number | undefined) => {
     if (value === undefined) return;
-    cells.push(
-      mainRow
-        ? { sheet: 'DANH SÁCH CHÍNH', row: mainRow, col, value }
-        : { sheet: 'DANH SÁCH CHÍNH', memberCode: codeKey || undefined, fullName: member.fullName, col, value }
-    );
+    cells.push({
+      sheet: 'DANH SÁCH CHÍNH',
+      maDinhDanh,
+      memberCode: maDinhDanh,
+      fullName: member.fullName,
+      col,
+      value,
+    });
   };
 
   if (meta?.familyCode !== undefined) pushMainCell(1, meta.familyCode); // A
@@ -547,6 +561,7 @@ export function buildMemberEditCellUpserts(params: {
 
 /**
  * Syncs ONLY the selected week's attendance columns on `DANH SÁCH CHÍNH` via `action: "syncWeek"`.
+ * Strictly sends real `maDinhDanh` (NEVER fabricates fake codes from `idx + 1`!).
  */
 export async function syncWeekToSheet(params: {
   config: SheetSyncConfig;
@@ -578,16 +593,17 @@ export async function syncWeekToSheet(params: {
     state.homeVisitReceived[weekKey] ??
     {};
 
-  const rows = members.map((m, idx) => {
+  const rows = members.map((m) => {
     const meta = state.memberMeta[m.id];
-    const memberCode = meta?.memberCode || formatDa02MemberCode(workspace.idPrefix, idx + 1);
+    const maDinhDanh = resolveRealMaDinhDanh(workspace.id, m.fullName, meta?.memberCode);
     const mask = records[m.id] ?? 0;
     const didGo = isAttending(mask, 4);
     const wasReceived = Boolean(receivedMap[m.id]);
     const effHome = getEffectiveHomeVisit(didGo, wasReceived);
 
     return {
-      memberCode,
+      maDinhDanh: maDinhDanh ?? '',
+      memberCode: maDinhDanh ?? '',
       fullName: m.fullName,
       cn: isAttending(mask, 1) ? 1 : '',
       pa: isAttending(mask, 2) ? 1 : '',
@@ -670,6 +686,7 @@ function buildCellDedupKey(cell: SheetCellUpsert): string {
     cell.row ?? '',
     cell.col ?? '',
     cell.colLetter ?? '',
+    cell.maDinhDanh ?? '',
     cell.memberCode ?? '',
     cell.fullName ?? '',
     cell.weekLabel ?? '',
