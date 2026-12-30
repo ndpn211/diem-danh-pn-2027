@@ -452,9 +452,10 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     [members]
   );
   const secondaryCount = useMemo(
-    () => members.filter((m) => getMemberKind(m) === 'secondary').length,
+    () => members.filter((m) => m.isActive && getMemberKind(m) === 'secondary').length,
     [members]
   );
+  const activeTotalCount = officialMembers.length + secondaryCount;
 
   const weeklyRows = useMemo(
     () =>
@@ -1144,7 +1145,7 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                       <div className="text-[10px] text-slate-500">DS phụ</div>
                     </div>
                     <div className="p-2 rounded bg-slate-50 dark:bg-slate-800/60">
-                      <div className="text-base font-bold text-slate-900 dark:text-slate-100">{members.length}</div>
+                      <div className="text-base font-bold text-slate-900 dark:text-slate-100">{activeTotalCount}</div>
                       <div className="text-[10px] text-slate-500">Tổng hiện hành</div>
                     </div>
                   </div>
@@ -1170,13 +1171,13 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
                   </div>
                   {da02State.baselineOfficialCount !== null && (
                     <div className="flex items-center gap-1.5 text-[11px]">
-                      {members.length - da02State.baselineOfficialCount === 0 ? (
+                      {activeTotalCount - da02State.baselineOfficialCount === 0 ? (
                         <span className="text-emerald-600 flex items-center gap-1">
                           <CheckCircle2 className="w-3.5 h-3.5" /> Khớp mốc chuẩn ({da02State.baselineOfficialCount})
                         </span>
                       ) : (
                         <span className="text-amber-600 flex items-center gap-1">
-                          <AlertCircle className="w-3.5 h-3.5" /> Chênh lệch: {members.length - da02State.baselineOfficialCount} hồ sơ
+                          <AlertCircle className="w-3.5 h-3.5" /> Chênh lệch: {activeTotalCount - da02State.baselineOfficialCount} hồ sơ
                         </span>
                       )}
                     </div>

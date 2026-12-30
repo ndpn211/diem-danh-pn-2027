@@ -55,6 +55,7 @@ function clip(val: string | undefined | null, max: number): string {
 }
 
 function sanitizeCategory(cat: string): MemberCategory {
+  if (cat === 'Thành viên phụ') return 'Mới';
   return VALID_CATEGORY_SET.has(cat) ? (cat as MemberCategory) : 'Mới';
 }
 
@@ -903,13 +904,28 @@ export async function saveMemberCloud(
   const safeId = sanitizeId(member.id);
   const ref = doc(db, 'workspaces', workspaceId, 'members', safeId);
   const path = `workspaces/${workspaceId}/members/${safeId}`;
+  const isSecondary =
+    member.memberKind === 'secondary' ||
+    member.isStarUnlisted === true ||
+    member.excludeFromChurchReport === true ||
+    member.category === 'Thành viên phụ';
+  const rawNote = clip(member.note, 300);
+  const alreadyHasStarTag =
+    /(?:^|[\s·\-/,])\*+(?:$|[\s·\-/,])/.test(rawNote) ||
+    /\*\s*(?:phụ|phu|chưa bt|chua bt)/i.test(rawNote);
+  const persistedNote = isSecondary
+    ? alreadyHasStarTag
+      ? rawNote
+      : clip(rawNote ? `* Phụ · ${rawNote}` : '* Phụ', 300)
+    : rawNote;
+
   const cleanPayload = {
     fullName: clip(member.fullName, 100) || 'Chưa đặt tên',
     group: clip(member.group, 40) || 'Chưa phân tổ',
     category: sanitizeCategory(member.category),
     baptismDate: sanitizeBaptismDate(member.baptismDate),
     phone: clip(member.phone, 24),
-    note: clip(member.note, 300),
+    note: persistedNote,
     isActive: member.isActive !== false,
     ...(typeof member.inStudentDorm === 'boolean' ? { inStudentDorm: member.inStudentDorm } : {}),
     ...(member.membershipStatus ? { membershipStatus: member.membershipStatus } : {}),
