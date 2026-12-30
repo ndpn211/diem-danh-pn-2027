@@ -301,7 +301,9 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
           statusLower.includes('ngưng') ||
           statusLower.includes('ngung') ||
           statusLower.includes('qua đời') ||
-          statusLower.includes('qua doi');
+          statusLower.includes('qua doi') ||
+          statusLower.includes('không sử dụng') ||
+          statusLower.includes('khong su dung');
 
         if (!isInactiveStatus) {
           if (isSecondary) secondaryCountPulled++;
@@ -356,7 +358,8 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
             statusRaw === 'Đang ở DS phụ' ||
             statusRaw === 'Chuyển đi' ||
             statusRaw === 'Ngưng sinh hoạt' ||
-            statusRaw === 'Qua đời'
+            statusRaw === 'Qua đời' ||
+            statusRaw === 'Không sử dụng'
               ? statusRaw
               : isSecondary
               ? 'Đang ở DS phụ'
@@ -447,13 +450,32 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
   };
 
   const weeks2027 = useMemo(() => getDa02CalendarWeeks(2027), []);
+  const isSheetInactive = (m: Member) => {
+    const st = da02State.memberMeta[m.id]?.status;
+    return (
+      !m.isActive ||
+      st === 'Không sử dụng' ||
+      st === 'Chuyển đi' ||
+      st === 'Ngưng sinh hoạt' ||
+      st === 'Qua đời'
+    );
+  };
+
   const officialMembers = useMemo(
-    () => getChurchReportMembers(members).filter((m) => m.isActive),
-    [members]
+    () =>
+      getChurchReportMembers(members).filter(
+        (m) => !isSheetInactive(m) && da02State.memberMeta[m.id]?.status !== 'Đang ở DS phụ'
+      ),
+    [members, da02State.memberMeta]
   );
   const secondaryCount = useMemo(
-    () => members.filter((m) => m.isActive && getMemberKind(m) === 'secondary').length,
-    [members]
+    () =>
+      members.filter(
+        (m) =>
+          !isSheetInactive(m) &&
+          (getMemberKind(m) === 'secondary' || da02State.memberMeta[m.id]?.status === 'Đang ở DS phụ')
+      ).length,
+    [members, da02State.memberMeta]
   );
   const activeTotalCount = officialMembers.length + secondaryCount;
 

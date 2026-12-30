@@ -287,8 +287,19 @@ function AppContent() {
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   useBackButton(workspacePickerOpen, () => setWorkspacePickerOpen(false));
   const churchReportMembers = useMemo(
-    () => getChurchReportMembers(store.members),
-    [store.members]
+    () =>
+      getChurchReportMembers(store.members).filter((m) => {
+        if (m.isActive === false) return false;
+        const st = da02State.memberMeta[m.id]?.status;
+        return (
+          st !== 'Đang ở DS phụ' &&
+          st !== 'Không sử dụng' &&
+          st !== 'Chuyển đi' &&
+          st !== 'Ngưng sinh hoạt' &&
+          st !== 'Qua đời'
+        );
+      }),
+    [store.members, da02State.memberMeta]
   );
 
   // Load members of the other phòng nhóm (read-only) for cross-room duplicate warnings.
@@ -872,6 +883,7 @@ function AppContent() {
                     members={store.members}
                     groups={allGroups}
                     attendance={store.attendance}
+                    memberMeta={da02State.memberMeta}
                     targets={store.targets}
                     selectedWeekKey={selectedWeekKey}
                     onSelectWeekKey={setSelectedWeekKey}

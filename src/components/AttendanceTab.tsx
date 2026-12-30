@@ -25,6 +25,7 @@ import {
   TargetYearDoc,
   WorkspaceId,
 } from '../types';
+import type { Da02MemberMeta } from '../types/da02';
 import { SelfCheckinReviewBar } from './SelfCheckinReviewBar';
 import {
   formatDateVN,
@@ -76,6 +77,7 @@ interface AttendanceTabProps {
   members: Member[];
   groups: string[];
   attendance: Record<string, AttendanceWeekDoc>;
+  memberMeta?: Record<string, Da02MemberMeta>;
   targets?: Record<number, TargetYearDoc>;
   selectedWeekKey: string;
   onSelectWeekKey: (wk: string) => void;
@@ -110,6 +112,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
   members,
   groups,
   attendance,
+  memberMeta = {},
   targets = {},
   selectedWeekKey,
   onSelectWeekKey,
@@ -887,17 +890,22 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                             <span className="line-clamp-2 break-words min-w-0">
                               {member.fullName}
                             </span>
-                            {isStarAuxiliaryMember(member) && (
+                            {(isStarAuxiliaryMember(member) || memberMeta[member.id]?.status === 'Đang ở DS phụ') && (
                               <span
-                                title="Trẻ em — không cộng vào mục tiêu tuần/tháng hay báo cáo gửi Hội Thánh"
-                                className="inline-flex items-center rounded px-1.5 py-0.5 text-[0.6rem] font-semibold leading-none bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 shrink-0"
+                                title="Danh sách phụ — không cộng vào mục tiêu tuần/tháng hay báo cáo gửi Hội Thánh"
+                                className="inline-flex items-center rounded px-1.5 py-0.5 text-[0.6rem] font-semibold leading-none bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 shrink-0"
                               >
-                                Trẻ em
+                                DS phụ
                               </span>
                             )}
                           </div>
-                          <div className="text-[0.65rem] sm:text-xs text-m3-on-variant truncate landscape:max-lg:hidden">
-                            {member.group} · {member.category}
+                          <div className="text-[0.65rem] sm:text-xs text-m3-on-variant truncate landscape:max-lg:hidden flex items-center gap-1.5">
+                            {memberMeta[member.id]?.memberCode && (
+                              <span className="font-mono text-[0.6rem] font-semibold px-1 rounded bg-m3-surface-high text-m3-on-variant border border-m3-outline-variant/50 shrink-0">
+                                {memberMeta[member.id].memberCode}
+                              </span>
+                            )}
+                            <span className="truncate">{member.group} · {member.category}</span>
                           </div>
                         </button>
                       </td>

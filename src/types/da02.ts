@@ -19,7 +19,8 @@ export type Da02MemberStatus =
   | 'Đang ở DS phụ'
   | 'Chuyển đi'
   | 'Ngưng sinh hoạt'
-  | 'Qua đời';
+  | 'Qua đời'
+  | 'Không sử dụng';
 
 export type Da02MovementType =
   | 'baptism_in'     // Báp-têm vào DS (+1)

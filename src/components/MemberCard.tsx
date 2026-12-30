@@ -73,7 +73,8 @@ export const MemberCard = React.memo<MemberCardProps>(
     const isInactiveSheetStatus =
       sheetStatus === 'Chuyển đi' ||
       sheetStatus === 'Ngưng sinh hoạt' ||
-      sheetStatus === 'Qua đời';
+      sheetStatus === 'Qua đời' ||
+      sheetStatus === 'Không sử dụng';
 
     const memberCode = meta?.memberCode?.trim();
     const familyCode = meta?.familyCode?.trim();
