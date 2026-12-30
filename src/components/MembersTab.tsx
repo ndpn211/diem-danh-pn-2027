@@ -402,8 +402,9 @@ export const MembersTab: React.FC<MembersTabProps> = ({
   }, [categoryPopoverOpen]);
 
   const baseFilteredMembers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim().normalize('NFC').toLowerCase();
     return members.filter((m) => {
+      if (m.isActive === false) return false;
       if (groupFilter !== 'ALL') {
         if (groupFilter === 'Chưa phân tổ') {
           const g = (m.group || '').trim();
@@ -425,6 +426,7 @@ export const MembersTab: React.FC<MembersTabProps> = ({
           meta?.status ?? '',
         ]
           .join(' ')
+          .normalize('NFC')
           .toLowerCase();
         if (!haystack.includes(q)) {
           return false;

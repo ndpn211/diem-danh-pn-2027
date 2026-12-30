@@ -29,6 +29,7 @@ import {
   Da02WorkspaceState,
   formatDa02MemberCode,
   getAgeGroup2027,
+  getDisplayMemberCode,
 } from '../types/da02';
 import { getDa02CalendarWeeks } from '../utils/calendar2027';
 import { buildDa02MonthlyRows, buildDa02WeeklyRows, getEffectiveHomeVisit } from '../utils/da02Attendance';
@@ -71,7 +72,10 @@ interface Da02HubModalProps {
   currentWeekKey?: string;
   isAdmin: boolean;
   onImportMembers?: (members: Member[]) => void;
-  onPullMembersFromSheet?: (members: Member[]) => Promise<{ saved: number; deactivated: number }>;
+  onPullMembersFromSheet?: (
+    members: Member[],
+    options?: { replace?: boolean }
+  ) => Promise<{ saved: number; deactivated: number; deleted?: number }>;
 }
 
 const HUB_TABS: { id: Da02HubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -209,7 +213,16 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
     return 'Mới';
   };
 
-  const handlePullMembersFromSheet = async () => {
+  const normalizeVnKey = (s: string) =>
+    s.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+
+  const handlePullMembersFromSheet = async (replaceMode = false) => {
+    if (replaceMode) {
+      const ok = window.confirm(
+        'Xóa sạch dữ liệu thành viên cũ/trùng không có Mã định danh trên App và thay thế hoàn toàn bằng danh sách từ tab TẠO MÃ ĐỊNH DANH trên Google Sheet?'
+      );
+      if (!ok) return;
+    }
     setSyncBusy(true);
     try {
       const snap = await pullMembersFromSheet(syncConfig, workspace.id);
@@ -226,17 +239,20 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
 
       const pulled = snap.members ?? [];
 
-      // Build existing member lookup by maDinhDanh and unique normalized fullName
+      // Build existing member lookup by maDinhDanh and unique NFC-normalized fullName
       const existingByCode = new Map<string, Member>();
       const existingByUniqueName = new Map<string, Member>();
       const dupExistingNames = new Set<string>();
 
       members.forEach((m) => {
-        const metaCode = (da02State.memberMeta[m.id]?.memberCode || '').trim().replace(/\s+/g, '').toUpperCase();
+        const metaCode = getDisplayMemberCode(m.id, da02State.memberMeta[m.id], m.note)
+          .trim()
+          .replace(/\s+/g, '')
+          .toUpperCase();
         if (metaCode && !existingByCode.has(metaCode)) {
           existingByCode.set(metaCode, m);
         }
-        const n = m.fullName.trim().replace(/\s+/g, ' ').toLowerCase();
+        const n = normalizeVnKey(m.fullName);
         if (n) {
           if (existingByUniqueName.has(n) || dupExistingNames.has(n)) {
             existingByUniqueName.delete(n);
@@ -250,7 +266,7 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
       const claimedExistingIds = new Set<string>();
       const seenPulledCodes = new Set<string>();
       const nextMembers: Member[] = [];
-      const nextMeta = { ...da02State.memberMeta };
+      const nextMeta = replaceMode ? {} as typeof da02State.memberMeta : { ...da02State.memberMeta };
       let addedCount = 0;
       let updatedCount = 0;
       let officialCount = 0;
@@ -260,7 +276,7 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
       for (let i = 0; i < pulled.length; i++) {
         const item = pulled[i];
         const code = (item.maDinhDanh || item.memberCode || '').trim().replace(/\s+/g, '').toUpperCase();
-        const fullName = (item.hoTen || item.fullName || '').trim();
+        const fullName = (item.hoTen || item.fullName || '').normalize('NFC').trim();
         if (!code && !fullName) continue;
 
         if (code) {
@@ -271,16 +287,21 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
           seenPulledCodes.add(code);
         }
 
-        const nameKey = fullName.replace(/\s+/g, ' ').toLowerCase();
+        const nameKey = normalizeVnKey(fullName);
         let matched: Member | undefined;
 
-        if (code && existingByCode.has(code)) {
-          matched = existingByCode.get(code);
-        } else if (nameKey && existingByUniqueName.has(nameKey)) {
-          const candidate = existingByUniqueName.get(nameKey);
-          if (candidate && !claimedExistingIds.has(candidate.id)) {
-            matched = candidate;
+        if (!replaceMode) {
+          if (code && existingByCode.has(code)) {
+            matched = existingByCode.get(code);
+          } else if (nameKey && existingByUniqueName.has(nameKey)) {
+            const candidate = existingByUniqueName.get(nameKey);
+            if (candidate && !claimedExistingIds.has(candidate.id)) {
+              matched = candidate;
+            }
           }
+        } else if (code && existingByCode.has(code)) {
+          // Even in Replace mode, preserve existing member doc ID if it already matched by exact maDinhDanh (keeps attendance history!)
+          matched = existingByCode.get(code);
         }
 
         const safeCodeSlug = code ? code.toLowerCase().replace(/[^a-z0-9]/g, '_') : `row_${item.sheetRow || item.row || i + 7}`;
@@ -404,20 +425,26 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
       onDa02StateChange(savedDa02);
 
       let deactivatedCount = 0;
+      let deletedCount = 0;
       if (onPullMembersFromSheet && nextMembers.length > 0) {
-        const res = await onPullMembersFromSheet(nextMembers);
+        const res = await onPullMembersFromSheet(nextMembers, { replace: replaceMode });
         deactivatedCount = res.deactivated;
+        deletedCount = res.deleted ?? 0;
       }
 
       const totalDupSkipped = (snap.duplicatesSkipped ?? 0) + clientDupSkipped;
       const sourceLabel = snap.sourceTab || 'TẠO MÃ ĐỊNH DANH';
-      const msg = `Đã kéo về ${nextMembers.length} thành viên sạch từ tab "${sourceLabel}" (DS chính: ${officialCount} · DS phụ: ${secondaryCountPulled} · thêm mới ${addedCount}, cập nhật ${updatedCount}${totalDupSkipped > 0 ? `, lọc ${totalDupSkipped} mã trùng` : ''}${deactivatedCount > 0 ? `, tạm ẩn ${deactivatedCount} hồ sơ cũ/trùng` : ''}).`;
+      const msg = `Đã kéo về ${nextMembers.length} thành viên sạch từ tab "${sourceLabel}" (DS chính: ${officialCount} · DS phụ: ${secondaryCountPulled} · thêm mới ${addedCount}, cập nhật ${updatedCount}${totalDupSkipped > 0 ? `, lọc ${totalDupSkipped} mã trùng` : ''}${deletedCount > 0 ? `, đã xóa sạch ${deletedCount} hồ sơ cũ/trùng` : ''}${deactivatedCount > 0 ? `, tạm ẩn ${deactivatedCount} hồ sơ cũ/trùng` : ''}).`;
       updateSyncConfig({
         lastSyncAt: now,
         lastSyncStatus: 'ok',
         lastSyncMessage: msg,
       });
-      showToast(`Đã kéo về ${nextMembers.length} thành viên từ Sheet (${officialCount} DS chính · ${secondaryCountPulled} DS phụ)`);
+      showToast(
+        deletedCount > 0
+          ? `Đã thay thế sạch: ${nextMembers.length} thành viên (xóa ${deletedCount} cũ/trùng)`
+          : `Đã kéo về ${nextMembers.length} thành viên từ Sheet (${officialCount} DS chính · ${secondaryCountPulled} DS phụ)`
+      );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Lỗi khi kéo danh sách từ Sheet';
       updateSyncConfig({
@@ -1440,12 +1467,23 @@ export const Da02HubModal: React.FC<Da02HubModalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => void handlePullMembersFromSheet()}
+                    onClick={() => void handlePullMembersFromSheet(false)}
                     disabled={syncBusy || !syncConfig.webAppUrl || !isAdmin}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 shadow-xs"
                   >
                     <Download className="w-3.5 h-3.5" />
                     {syncBusy ? 'Đang kéo danh sách...' : 'Tải / Đồng bộ danh sách từ Sheet về App'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handlePullMembersFromSheet(true)}
+                    disabled={syncBusy || !syncConfig.webAppUrl || !isAdmin}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-300 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800 disabled:opacity-50"
+                    title="Xóa sạch hồ sơ cũ/trùng không có Mã định danh và thay thế hoàn toàn bằng danh sách từ tab TẠO MÃ ĐỊNH DANH"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Xóa cũ &amp; Thay thế từ Sheet
                   </button>
 
                   <button

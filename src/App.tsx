@@ -1233,10 +1233,10 @@ function AppContent() {
                 showToast(`Đã đồng bộ ${imported.length} hồ sơ từ file DA02 2027`);
               })();
             }}
-            onPullMembersFromSheet={async (pulledMembers) => {
+            onPullMembersFromSheet={async (pulledMembers, options) => {
               if (!user || !workspace || !isAdmin || syncStatus.mode !== 'cloud') {
                 showToast('Chỉ Quản trị viên đã đăng nhập mới được kéo danh sách từ Sheet về App.', 'error');
-                return { saved: 0, deactivated: 0 };
+                return { saved: 0, deactivated: 0, deleted: 0 };
               }
               const existingById = new Map(store.members.map((m) => [m.id, m]));
               const pulledIds = new Set(pulledMembers.map((m) => m.id));
@@ -1247,7 +1247,16 @@ function AppContent() {
                   slice.map((m) => saveMemberCloud(workspace.id, user.uid, m, !existingById.has(m.id)))
                 );
               }
-              // Deactivate any active member not present in the deduplicated TẠO MÃ ĐỊNH DANH pull (keeps attendance history intact)
+              if (options?.replace) {
+                const toDeleteIds = store.members
+                  .filter((m) => !pulledIds.has(m.id))
+                  .map((m) => m.id);
+                if (toDeleteIds.length > 0 && isSuperAdmin) {
+                  await deleteMembersCloud(workspace.id, toDeleteIds);
+                  return { saved: pulledMembers.length, deactivated: 0, deleted: toDeleteIds.length };
+                }
+              }
+              // Deactivate any active member not present in the deduplicated TẠO MÃ ĐỊNH DANH pull
               const toDeactivate = store.members.filter(
                 (m) => m.isActive && !pulledIds.has(m.id)
               );
@@ -1257,7 +1266,7 @@ function AppContent() {
                   slice.map((m) => saveMemberCloud(workspace.id, user.uid, { ...m, isActive: false }, false))
                 );
               }
-              return { saved: pulledMembers.length, deactivated: toDeactivate.length };
+              return { saved: pulledMembers.length, deactivated: toDeactivate.length, deleted: 0 };
             }}
           />
         )}
